@@ -45,6 +45,36 @@ function readLesson(selector) {
   };
 }
 
+
+// Runs in the page: counts the key events the page really receives.
+function installProbe() {
+  if (window.__atProbe) { window.__atProbe.n = 0; window.__atProbe.trusted = 0; window.__atProbe.last = ''; return; }
+  const p = (window.__atProbe = { n: 0, trusted: 0, last: '' });
+  window.addEventListener('keydown', (e) => {
+    p.n++; if (e.isTrusted) p.trusted++;
+    const t = e.target || {};
+    p.last = e.key + ' (keyCode ' + e.keyCode + ') -> ' + (t.tagName || '?') + (t.className ? '.' + String(t.className).slice(0, 40) : '');
+  }, true);
+}
+
+// Runs in the page: shows a status box for 30 seconds.
+function showToast(msg) {
+  const old = document.getElementById('__at_toast');
+  if (old) old.remove();
+  const d = document.createElement('div');
+  d.id = '__at_toast';
+  d.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:2147483647;max-width:560px;' +
+    'background:#111;color:#0f0;font:13px/1.4 monospace;padding:10px 12px;border-radius:6px;white-space:pre-wrap;';
+  d.textContent = msg;
+  d.onclick = () => d.remove();
+  document.documentElement.appendChild(d);
+  setTimeout(() => d.remove(), 30000);
+  return window.__atProbe ? { n: window.__atProbe.n, trusted: window.__atProbe.trusted, last: window.__atProbe.last } : null;
+}
+function readProbe() {
+  return window.__atProbe ? { n: window.__atProbe.n, trusted: window.__atProbe.trusted, last: window.__atProbe.last } : { n: -1, trusted: 0, last: '' };
+}
+
 const SHIFTED = { '!':'1','@':'2','#':'3','$':'4','%':'5','^':'6','&':'7','*':'8','(':'9',')':'0',
   '_':'-','+':'=','{':'[','}':']','|':'\\',':':';','"':"'",'<':',','>':'.','?':'/','~':'`' };
 const VK = { ';':186,'=':187,',':188,'-':189,'.':190,'/':191,'`':192,'[':219,'\\':220,']':221,"'":222,' ':32 };
@@ -96,12 +126,17 @@ chrome.action.onClicked.addListener(async (tab) => {
     const [{ result }] = await chrome.scripting.executeScript({
       target, func: readLesson, args: [SELECTOR],
     });
+    await chrome.scripting.executeScript({ target, func: installProbe });
     console.log('Auto Typer found:', result.method, result.count, JSON.stringify(result.text));
 
     const text = (result.text || '')
       .replace(/\u00a0/g, ' ')
       .replace(/[\u21b5\u23ce]/g, '\n');
-    if (!text) { console.warn('Auto Typer: no lesson text found.'); return; }
+    if (!text) {
+      console.warn('Auto Typer: no lesson text found.');
+      await chrome.scripting.executeScript({ target, func: showToast, args: ['Auto Typer: NO lesson text found (method: ' + result.method + ').'] });
+      return;
+    }
 
     // Click the lesson area so the page's typing input has focus
     const mouse = { x: result.x, y: result.y, button: 'left', clickCount: 1 };
@@ -110,11 +145,23 @@ chrome.action.onClicked.addListener(async (tab) => {
     await sleep(300);
 
     const baseDelay = 60000 / (WPM * 5);
+    let sent = 0;
     for (const ch of text) {
       if (!running.has(tab.id)) break;
       await sendChar(target, ch);
+      sent++;
       await sleep(baseDelay * (1 + (Math.random() * 2 - 1) * JITTER));
     }
+    const [{ result: probe }] = await chrome.scripting.executeScript({ target, func: readProbe });
+    await chrome.scripting.executeScript({
+      target, func: showToast,
+      args: ['Auto Typer report\n' +
+        'method: ' + result.method + '\n' +
+        'found ' + result.count + ' chars: ' + JSON.stringify(text.slice(0, 40)) + '\n' +
+        'keys sent: ' + sent + '\n' +
+        'page received: ' + probe.n + ' keydowns (' + probe.trusted + ' trusted)\n' +
+        'last key seen: ' + (probe.last || 'none') + '\n(click this box to close)'],
+    });
   } catch (e) {
     console.error('Auto Typer error:', e);
   } finally {
