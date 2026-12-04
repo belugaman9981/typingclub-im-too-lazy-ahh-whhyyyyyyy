@@ -1,54 +1,106 @@
 // ---- Settings you can tweak ----
-const WPM = 40;               // average speed
-const JITTER = 0.5;           // 0 = robotic, 0.5 = +/-50% random delay per key
-const START_DELAY_MS = 1000;  // wait after clicking before typing starts
-const SELECTOR = '.token, [class*="token"]'; // tried first; fallback is automatic
+const WPM = 40;                 // average speed
+const JITTER = 0.5;             // 0 = robotic, 0.5 = +/-50% random delay per key
+const START_DELAY_MS = 1000;    // wait after clicking before typing starts
+const GIVE_UP_AFTER_MS = 8000;  // stop if no highlighted key is seen for this long
 // --------------------------------
 
 const running = new Set();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Runs inside the lesson page. Returns the text to type + a point to click.
-function readLesson(selector) {
-  const visible = (el) => {
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0;
+// ===== functions that run INSIDE the page (every frame) =====
+
+// Finds the highlighted (blue) key on the on-screen keyboard = next key to press.
+function readState() {
+  const stats = {
+    url: location.href.slice(0, 70),
+    singles: 0, highlighted: 0,
+    canvases: document.querySelectorAll('canvas').length,
+    iframes: document.querySelectorAll('iframe').length,
   };
-  const leavesOf = (nodes) =>
-    nodes.filter((n) => !nodes.some((o) => o !== n && n.contains(o)));
+  try {
+    const vis = (el) => {
+      const r = el.getBoundingClientRect();
+      const s = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+    };
+    const text = (el) => (el.textContent || '').trim();
+    const isBlue = (c) => {
+      const m = (c || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+      if (!m) return false;
+      const r = +m[1], g = +m[2], b = +m[3], a = m[4] === undefined ? 1 : +m[4];
+      return a > 0.3 && b > 180 && b - r > 50 && b - g > 20;
+    };
+    const blueAncestor = (el) => {
+      let n = el;
+      for (let i = 0; i < 4 && n && n !== document.body; i++, n = n.parentElement) {
+        const cs = getComputedStyle(n);
+        if (isBlue(cs.backgroundColor) || isBlue(cs.fill)) return n;
+      }
+      return null;
+    };
+    const area = (el) => { const r = el.getBoundingClientRect(); return r.width * r.height; };
 
-  let nodes = leavesOf([...document.querySelectorAll(selector)].filter(visible));
-  let method = 'selector';
+    const leaves = [...document.querySelectorAll('*')].filter((el) => el.children.length === 0 && vis(el));
+    const singles = leaves.filter((el) => text(el).length === 1);
+    stats.singles = singles.length;
 
-  if (!nodes.length) {
-    // Fallback: visible single-character leaf elements; take the topmost row
-    // (the lesson cards sit above the on-screen keyboard).
-    const singles = [...document.querySelectorAll('body *')].filter(
-      (el) => el.children.length === 0 && el.textContent.trim().length === 1 && visible(el)
-    );
-    if (singles.length) {
-      const minTop = Math.min(...singles.map((e) => e.getBoundingClientRect().top));
-      nodes = singles
-        .filter((e) => Math.abs(e.getBoundingClientRect().top - minTop) < 40)
-        .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
-      method = 'fallback-top-row';
+    let shift = false, wantSpace = false, wantEnter = false;
+    for (const el of leaves) {
+      const t = text(el).toLowerCase();
+      if ((t === 'shift' || t === 'space' || t === 'enter') && blueAncestor(el)) {
+        if (t === 'shift') shift = true;
+        if (t === 'space') wantSpace = true;
+        if (t === 'enter') wantEnter = true;
+      }
     }
-  }
 
-  const first = nodes[0] && nodes[0].getBoundingClientRect();
-  return {
-    method,
-    count: nodes.length,
-    text: nodes.map((n) => n.textContent).join(''),
-    x: first ? first.left + first.width / 2 : window.innerWidth / 2,
-    y: first ? first.top + first.height / 2 : window.innerHeight / 3,
-  };
+    const hits = [];
+    for (const el of singles) {
+      const box = blueAncestor(el);
+      if (box) hits.push({ el, box });
+    }
+    stats.highlighted = hits.length;
+
+    let ch = null;
+    if (hits.length) {
+      hits.sort((a, b) => area(a.box) - area(b.box));
+      const { el, box } = hits[0];
+      const inBox = singles.filter((s) => box.contains(s));
+      let pick = el;
+      if (inBox.length === 2) {
+        // key with two labels (e.g. "!" over "1"): lower one is the normal char
+        inBox.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+        pick = shift ? inBox[0] : inBox[1];
+      }
+      ch = text(pick);
+      if (shift && /[a-z]/.test(ch)) ch = ch.toUpperCase();
+    } else if (wantSpace) ch = ' ';
+    else if (wantEnter) ch = '\n';
+
+    return { ch, stats };
+  } catch (e) {
+    stats.error = String(e);
+    return { ch: null, stats };
+  }
 }
 
+// Where to click so the lesson (maybe an iframe) gets keyboard focus.
+function focusPoint() {
+  let best = null, bestArea = 0;
+  for (const f of document.querySelectorAll('iframe')) {
+    const r = f.getBoundingClientRect();
+    const a = r.width * r.height;
+    if (a > bestArea) { bestArea = a; best = r; }
+  }
+  if (best && bestArea > 40000) {
+    return { x: best.left + best.width / 2, y: best.top + Math.min(best.height / 2, 200) };
+  }
+  return { x: innerWidth / 2, y: innerHeight / 3 };
+}
 
-// Runs in the page: counts the key events the page really receives.
 function installProbe() {
-  if (window.__atProbe) { window.__atProbe.n = 0; window.__atProbe.trusted = 0; window.__atProbe.last = ''; return; }
+  if (window.__atProbe) { Object.assign(window.__atProbe, { n: 0, trusted: 0, last: '' }); return; }
   const p = (window.__atProbe = { n: 0, trusted: 0, last: '' });
   window.addEventListener('keydown', (e) => {
     p.n++; if (e.isTrusted) p.trusted++;
@@ -56,24 +108,23 @@ function installProbe() {
     p.last = e.key + ' (keyCode ' + e.keyCode + ') -> ' + (t.tagName || '?') + (t.className ? '.' + String(t.className).slice(0, 40) : '');
   }, true);
 }
-
-// Runs in the page: shows a status box for 30 seconds.
+function readProbe() {
+  return window.__atProbe ? { n: window.__atProbe.n, trusted: window.__atProbe.trusted, last: window.__atProbe.last } : { n: 0, trusted: 0, last: '' };
+}
 function showToast(msg) {
   const old = document.getElementById('__at_toast');
   if (old) old.remove();
   const d = document.createElement('div');
   d.id = '__at_toast';
-  d.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:2147483647;max-width:560px;' +
-    'background:#111;color:#0f0;font:13px/1.4 monospace;padding:10px 12px;border-radius:6px;white-space:pre-wrap;';
+  d.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:2147483647;max-width:620px;' +
+    'background:#111;color:#0f0;font:12px/1.4 monospace;padding:10px 12px;border-radius:6px;white-space:pre-wrap;';
   d.textContent = msg;
   d.onclick = () => d.remove();
   document.documentElement.appendChild(d);
-  setTimeout(() => d.remove(), 30000);
-  return window.__atProbe ? { n: window.__atProbe.n, trusted: window.__atProbe.trusted, last: window.__atProbe.last } : null;
+  setTimeout(() => d.remove(), 60000);
 }
-function readProbe() {
-  return window.__atProbe ? { n: window.__atProbe.n, trusted: window.__atProbe.trusted, last: window.__atProbe.last } : { n: -1, trusted: 0, last: '' };
-}
+
+// ===== key sending (real key events via the debugger protocol) =====
 
 const SHIFTED = { '!':'1','@':'2','#':'3','$':'4','%':'5','^':'6','&':'7','*':'8','(':'9',')':'0',
   '_':'-','+':'=','{':'[','}':']','|':'\\',':':';','"':"'",'<':',','>':'.','?':'/','~':'`' };
@@ -102,65 +153,81 @@ async function sendChar(target, ch) {
     return;
   }
   const { shift, vk, code } = describe(ch);
-  const base = {
-    key: ch, code,
-    windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
-    modifiers: shift ? 8 : 0,
-  };
+  const base = { key: ch, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers: shift ? 8 : 0 };
   await send(target, 'Input.dispatchKeyEvent', { ...base, type: 'keyDown', text: ch, unmodifiedText: ch });
   await send(target, 'Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
 }
 
+async function poll(tabId) {
+  let res = [];
+  try {
+    res = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: readState });
+  } catch (e) {
+    return { ch: null, stats: [{ error: String(e) }] };
+  }
+  const stats = res.map((r) => r.result && r.result.stats).filter(Boolean);
+  const hit = res.find((r) => r.result && r.result.ch);
+  return { ch: hit ? hit.result.ch : null, stats };
+}
+
+// ===== main =====
+
 chrome.action.onClicked.addListener(async (tab) => {
   const target = { tabId: tab.id };
-
   if (running.has(tab.id)) { running.delete(tab.id); return; } // second click = stop
   running.add(tab.id);
 
+  let sent = 0, lastCh = '', reason = '', lastStats = [];
   try {
     await chrome.debugger.attach(target, '1.3');
-    // Make the page think it has focus even though the toolbar was just clicked
     await send(target, 'Emulation.setFocusEmulationEnabled', { enabled: true });
     await sleep(START_DELAY_MS);
 
-    const [{ result }] = await chrome.scripting.executeScript({
-      target, func: readLesson, args: [SELECTOR],
-    });
-    await chrome.scripting.executeScript({ target, func: installProbe });
-    console.log('Auto Typer found:', result.method, result.count, JSON.stringify(result.text));
+    try { await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: installProbe }); } catch (_) {}
 
-    const text = (result.text || '')
-      .replace(/\u00a0/g, ' ')
-      .replace(/[\u21b5\u23ce]/g, '\n');
-    if (!text) {
-      console.warn('Auto Typer: no lesson text found.');
-      await chrome.scripting.executeScript({ target, func: showToast, args: ['Auto Typer: NO lesson text found (method: ' + result.method + ').'] });
-      return;
-    }
-
-    // Click the lesson area so the page's typing input has focus
-    const mouse = { x: result.x, y: result.y, button: 'left', clickCount: 1 };
-    await send(target, 'Input.dispatchMouseEvent', { ...mouse, type: 'mousePressed' });
-    await send(target, 'Input.dispatchMouseEvent', { ...mouse, type: 'mouseReleased' });
+    // click the lesson area so it has focus
+    try {
+      const [{ result: pt }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: focusPoint });
+      const m = { x: pt.x, y: pt.y, button: 'left', clickCount: 1 };
+      await send(target, 'Input.dispatchMouseEvent', { ...m, type: 'mousePressed' });
+      await send(target, 'Input.dispatchMouseEvent', { ...m, type: 'mouseReleased' });
+    } catch (_) {}
     await sleep(300);
 
     const baseDelay = 60000 / (WPM * 5);
-    let sent = 0;
-    for (const ch of text) {
-      if (!running.has(tab.id)) break;
-      await sendChar(target, ch);
-      sent++;
+    let lastFound = Date.now();
+    while (running.has(tab.id)) {
+      const st = await poll(tab.id);
+      lastStats = st.stats;
+      if (!st.ch) {
+        if (Date.now() - lastFound > GIVE_UP_AFTER_MS) { reason = 'no highlighted key found for ' + GIVE_UP_AFTER_MS / 1000 + 's'; break; }
+        await sleep(250);
+        continue;
+      }
+      lastFound = Date.now();
+      await sendChar(target, st.ch);
+      sent++; lastCh = st.ch;
       await sleep(baseDelay * (1 + (Math.random() * 2 - 1) * JITTER));
     }
-    const [{ result: probe }] = await chrome.scripting.executeScript({ target, func: readProbe });
+    if (!reason) reason = 'stopped by you';
+
+    // report
+    let n = 0, trusted = 0, last = '';
+    try {
+      const probes = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: readProbe });
+      for (const p of probes) { n += p.result.n; trusted += p.result.trusted; if (p.result.last) last = p.result.last; }
+    } catch (_) {}
+    const frames = lastStats.slice(0, 6).map((s) =>
+      ' - ' + (s.error ? 'error: ' + s.error : s.url + ' | single-char elements: ' + s.singles +
+      ' | blue: ' + s.highlighted + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
     await chrome.scripting.executeScript({
-      target, func: showToast,
+      target: { tabId: tab.id }, func: showToast,
       args: ['Auto Typer report\n' +
-        'method: ' + result.method + '\n' +
-        'found ' + result.count + ' chars: ' + JSON.stringify(text.slice(0, 40)) + '\n' +
-        'keys sent: ' + sent + '\n' +
-        'page received: ' + probe.n + ' keydowns (' + probe.trusted + ' trusted)\n' +
-        'last key seen: ' + (probe.last || 'none') + '\n(click this box to close)'],
+        'keys sent: ' + sent + ' (last: ' + JSON.stringify(lastCh) + ')\n' +
+        'ended: ' + reason + '\n' +
+        'page received: ' + n + ' keydowns (' + trusted + ' trusted)\n' +
+        'last key seen: ' + (last || 'none') + '\n' +
+        'frames:\n' + frames + '\n(click this box to close)'],
     });
   } catch (e) {
     console.error('Auto Typer error:', e);
