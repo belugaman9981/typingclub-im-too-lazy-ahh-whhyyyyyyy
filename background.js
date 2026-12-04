@@ -6,6 +6,10 @@ const GIVE_UP_AFTER_MS = 8000;  // stop if no highlighted key is seen for this l
 // --------------------------------
 
 const running = new Set();
+const detachReasons = new Map();
+chrome.debugger.onDetach.addListener((source, reason) => {
+  if (source.tabId !== undefined) detachReasons.set(source.tabId, reason);
+});
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ===== functions that run INSIDE the page (every frame) =====
@@ -250,6 +254,34 @@ async function sendChar(target, ch) {
   await send(target, 'Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
 }
 
+
+async function focusClick(target, tabId) {
+  try {
+    const [{ result: pt }] = await chrome.scripting.executeScript({ target: { tabId }, func: focusPoint });
+    const m = { x: pt.x, y: pt.y, button: 'left', clickCount: 1 };
+    await send(target, 'Input.dispatchMouseEvent', { ...m, type: 'mousePressed' });
+    await send(target, 'Input.dispatchMouseEvent', { ...m, type: 'mouseReleased' });
+  } catch (_) {}
+}
+
+// Runs fn; if the debugger got detached (e.g. page navigated), re-attach once and retry.
+async function withReattach(target, tabId, fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    const why = detachReasons.get(tabId);
+    if (!/not attached|detached/i.test(String(e))) throw e;
+    if (why === 'canceled_by_user') throw new Error('debugging was cancelled from the yellow banner (Cancel / X)');
+    if (!running.has(tabId)) throw e;
+    await chrome.debugger.attach(target, '1.3');
+    detachReasons.delete(tabId);
+    await send(target, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+    await sleep(800);
+    await focusClick(target, tabId);
+    return await fn();
+  }
+}
+
 async function poll(tabId) {
   let res = [];
   try {
@@ -271,6 +303,7 @@ chrome.action.onClicked.addListener(async (tab) => {
 
   let sent = 0, lastCh = '', reason = '', lastStats = [];
   try {
+    detachReasons.delete(tab.id);
     await chrome.debugger.attach(target, '1.3');
     await send(target, 'Emulation.setFocusEmulationEnabled', { enabled: true });
     await sleep(START_DELAY_MS);
@@ -297,7 +330,7 @@ chrome.action.onClicked.addListener(async (tab) => {
         continue;
       }
       lastFound = Date.now();
-      await sendChar(target, st.ch);
+      await withReattach(target, tab.id, () => sendChar(target, st.ch));
       sent++; lastCh = st.ch;
       await sleep(baseDelay * (1 + (Math.random() * 2 - 1) * JITTER));
     }
@@ -331,6 +364,13 @@ chrome.action.onClicked.addListener(async (tab) => {
     });
   } catch (e) {
     console.error('Auto Typer error:', e);
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id }, func: showToast,
+        args: ['Auto Typer stopped after ' + sent + ' keys (last: ' + JSON.stringify(lastCh) + ')\n' +
+          'Error: ' + e + '\nDetach reason: ' + (detachReasons.get(tab.id) || 'none') + '\n(click this box to close)'],
+      });
+    } catch (_) {}
   } finally {
     running.delete(tab.id);
     try { await send(target, 'Emulation.setFocusEmulationEnabled', { enabled: false }); } catch (_) {}
