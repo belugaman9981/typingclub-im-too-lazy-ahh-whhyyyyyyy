@@ -60,6 +60,31 @@ function readState() {
       const box = blueAncestor(el);
       if (box) hits.push({ el, box });
     }
+    if (!hits.length && singles.length > 20) {
+      // Fallback: the highlighted key is the one whose styling differs from all the others.
+      const sig = (n) => {
+        const cs = getComputedStyle(n);
+        return [cs.backgroundColor, cs.backgroundImage === 'none' ? '' : cs.backgroundImage.slice(0, 80),
+          cs.boxShadow === 'none' ? '' : cs.boxShadow.slice(0, 80), cs.opacity, cs.color, cs.fontWeight,
+          cs.transform === 'none' ? '' : cs.transform, cs.borderTopColor].join('|');
+      };
+      const LEVELS = 4;
+      const chains = singles.map((el) => {
+        const arr = []; let n = el;
+        for (let i = 0; i < LEVELS && n && n !== document.body; i++, n = n.parentElement) arr.push(n);
+        return arr;
+      });
+      const sigs = chains.map((c) => c.map(sig));
+      const counts = Array.from({ length: LEVELS }, () => new Map());
+      sigs.forEach((sg) => sg.forEach((x, i) => counts[i].set(x, (counts[i].get(x) || 0) + 1)));
+      const modal = counts.map((m) => Math.max(0, ...m.values()));
+      for (let i = 0; i < singles.length; i++) {
+        for (let L = 0; L < chains[i].length; L++) {
+          if (counts[L].get(sigs[i][L]) <= 2 && modal[L] >= 10) { hits.push({ el: singles[i], box: chains[i][L] }); break; }
+        }
+      }
+      stats.byRarity = hits.length;
+    }
     stats.highlighted = hits.length;
 
     let ch = null;
@@ -99,6 +124,27 @@ function focusPoint() {
   return { x: innerWidth / 2, y: innerHeight / 3 };
 }
 
+
+// Describes the markup around the letter "a" so the highlight can be identified.
+function dumpDom() {
+  const vis = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const leaves = [...document.querySelectorAll('*')].filter(
+    (el) => el.children.length === 0 && vis(el) && (el.textContent || '').trim().toLowerCase() === 'a');
+  if (!leaves.length) return null;
+  const out = [location.hostname + ': ' + leaves.length + ' element(s) with text "a"'];
+  leaves.slice(0, 4).forEach((el, k) => {
+    let n = el;
+    for (let i = 0; i < 5 && n && n !== document.body; i++, n = n.parentElement) {
+      const cs = getComputedStyle(n), r = n.getBoundingClientRect();
+      out.push('#' + k + ' L' + i + ' <' + n.tagName.toLowerCase() + ' class="' + String(n.getAttribute('class') || '').slice(0, 50) +
+        '"> bg=' + cs.backgroundColor + ' img=' + (cs.backgroundImage === 'none' ? '-' : cs.backgroundImage.slice(0, 40)) +
+        ' shadow=' + (cs.boxShadow === 'none' ? '-' : cs.boxShadow.slice(0, 40)) + ' op=' + cs.opacity +
+        ' pos=' + Math.round(r.left) + ',' + Math.round(r.top));
+    }
+  });
+  return out.join('\n');
+}
+
 function installProbe() {
   if (window.__atProbe) { Object.assign(window.__atProbe, { n: 0, trusted: 0, last: '' }); return; }
   const p = (window.__atProbe = { n: 0, trusted: 0, last: '' });
@@ -116,7 +162,7 @@ function showToast(msg) {
   if (old) old.remove();
   const d = document.createElement('div');
   d.id = '__at_toast';
-  d.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:2147483647;max-width:620px;' +
+  d.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:2147483647;max-width:760px;max-height:70vh;overflow:auto;' +
     'background:#111;color:#0f0;font:12px/1.4 monospace;padding:10px 12px;border-radius:6px;white-space:pre-wrap;';
   d.textContent = msg;
   d.onclick = () => d.remove();
@@ -219,7 +265,15 @@ chrome.action.onClicked.addListener(async (tab) => {
     } catch (_) {}
     const frames = lastStats.slice(0, 6).map((s) =>
       ' - ' + (s.error ? 'error: ' + s.error : s.url + ' | single-char elements: ' + s.singles +
-      ' | blue: ' + s.highlighted + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
+      ' | highlighted: ' + s.highlighted + (s.byRarity !== undefined ? ' (by style: ' + s.byRarity + ')' : '') + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
+    let extra = '';
+    if (sent === 0) {
+      try {
+        const dumps = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: dumpDom });
+        const txt = dumps.map((d) => d.result).filter(Boolean).join('\n');
+        if (txt) extra = '\nDOM dump:\n' + txt.slice(0, 3500);
+      } catch (_) {}
+    }
     await chrome.scripting.executeScript({
       target: { tabId: tab.id }, func: showToast,
       args: ['Auto Typer report\n' +
@@ -227,7 +281,7 @@ chrome.action.onClicked.addListener(async (tab) => {
         'ended: ' + reason + '\n' +
         'page received: ' + n + ' keydowns (' + trusted + ' trusted)\n' +
         'last key seen: ' + (last || 'none') + '\n' +
-        'frames:\n' + frames + '\n(click this box to close)'],
+        'frames:\n' + frames + extra + '\n(click this box to close)'],
     });
   } catch (e) {
     console.error('Auto Typer error:', e);
