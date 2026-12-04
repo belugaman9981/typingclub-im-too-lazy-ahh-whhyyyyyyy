@@ -144,12 +144,23 @@ function readState() {
       const inBox = singles.filter((s) => box.contains(s));
       let pick = el;
       if (inBox.length === 2) {
-        // key with two labels (e.g. "!" over "1"): the lower one is the normal char
-        inBox.sort((x, y) => x.getBoundingClientRect().top - y.getBoundingClientRect().top);
-        pick = shift ? inBox[0] : inBox[1];
+        // key with two labels (e.g. ":" and ";"): decide by meaning, not by position
+        const SH = { '!':'1','@':'2','#':'3','$':'4','%':'5','^':'6','&':'7','*':'8','(':'9',')':'0',
+          '_':'-','+':'=','{':'[','}':']','|':'\\',':':';','"':"'",'<':',','>':'.','?':'/','~':'`' };
+        const [p1, q1] = inBox;
+        const tp = text(p1), tq = text(q1);
+        let base, shifted;
+        if (SH[tp] === tq) { shifted = p1; base = q1; }
+        else if (SH[tq] === tp) { shifted = q1; base = p1; }
+        else {
+          inBox.sort((x, y) => x.getBoundingClientRect().top - y.getBoundingClientRect().top);
+          shifted = inBox[0]; base = inBox[1];
+        }
+        pick = shift ? shifted : base;
       }
       ch = text(pick);
-      if (shift && /[a-z]/.test(ch)) ch = ch.toUpperCase();
+      // the page may store labels in capitals but draw them lowercase: only use a capital if Shift is highlighted
+      if (/[a-z]/i.test(ch)) ch = shift ? ch.toUpperCase() : ch.toLowerCase();
     } else if (wantSpace) ch = ' ';
     else if (wantEnter) ch = '\n';
 
