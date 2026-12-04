@@ -11,10 +11,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // ===== functions that run INSIDE the page (every frame) =====
 
 // Finds the highlighted (blue) key on the on-screen keyboard = next key to press.
+// Red keys are error markers and are ignored.
 function readState() {
   const stats = {
     url: location.href.slice(0, 70),
-    singles: 0, highlighted: 0,
+    singles: 0, highlighted: 0, red: 0,
     canvases: document.querySelectorAll('canvas').length,
     iframes: document.querySelectorAll('iframe').length,
   };
@@ -25,19 +26,49 @@ function readState() {
       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
     };
     const text = (el) => (el.textContent || '').trim();
-    const isBlue = (c) => {
+    const parse = (c) => {
       const m = (c || '').match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-      if (!m) return false;
-      const r = +m[1], g = +m[2], b = +m[3], a = m[4] === undefined ? 1 : +m[4];
-      return a > 0.3 && b > 180 && b - r > 50 && b - g > 20;
+      return m ? { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] } : null;
     };
-    const blueAncestor = (el) => {
-      let n = el;
-      for (let i = 0; i < 4 && n && n !== document.body; i++, n = n.parentElement) {
-        const cs = getComputedStyle(n);
-        if (isBlue(cs.backgroundColor) || isBlue(cs.fill)) return n;
+    const hsl = ({ r, g, b }) => {
+      r /= 255; g /= 255; b /= 255;
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b), l = (mx + mn) / 2;
+      let h = 0, s = 0;
+      if (mx !== mn) {
+        const d = mx - mn;
+        s = l > 0.5 ? d / (2 - mx - mn) : d / (mx + mn);
+        if (mx === r) h = (g - b) / d + (g < b ? 6 : 0);
+        else if (mx === g) h = (b - r) / d + 2;
+        else h = (r - g) / d + 4;
+        h *= 60;
       }
+      return { h, s, l };
+    };
+    const kind = (c) => {
+      const p = parse(c);
+      if (!p || p.a < 0.3) return null;
+      const { h, s, l } = hsl(p);
+      if (s < 0.3 || l < 0.25 || l > 0.92) return null;
+      if (h >= 185 && h <= 265) return 'blue';
+      if (h <= 20 || h >= 335) return 'red';
       return null;
+    };
+    const addKinds = (el, set) => {
+      const cs = getComputedStyle(el);
+      for (const c of [cs.backgroundColor, cs.fill]) { const k = kind(c); if (k) set.add(k); }
+    };
+    // colours on the element, its parents, and everything painted under its centre
+    const kindsFor = (el) => {
+      const set = new Set();
+      let n = el;
+      for (let i = 0; i < 4 && n && n !== document.body; i++, n = n.parentElement) addKinds(n, set);
+      const r = el.getBoundingClientRect();
+      const stack = document.elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2) || [];
+      for (const e of stack.slice(0, 8)) {
+        if (e === document.documentElement || e === document.body) continue;
+        addKinds(e, set);
+      }
+      return set;
     };
     const area = (el) => { const r = el.getBoundingClientRect(); return r.width * r.height; };
 
@@ -45,23 +76,34 @@ function readState() {
     const singles = leaves.filter((el) => text(el).length === 1);
     stats.singles = singles.length;
 
+    // the key cap = highest ancestor that still holds at most 2 single-char labels
+    const capOf = (el) => {
+      let best = el, n = el.parentElement;
+      for (let i = 0; i < 4 && n && n !== document.body; i++, n = n.parentElement) {
+        if (singles.filter((s) => n.contains(s)).length <= 2) best = n; else break;
+      }
+      return best;
+    };
+
     let shift = false, wantSpace = false, wantEnter = false;
     for (const el of leaves) {
       const t = text(el).toLowerCase();
-      if ((t === 'shift' || t === 'space' || t === 'enter') && blueAncestor(el)) {
+      if ((t === 'shift' || t === 'space' || t === 'enter') && kindsFor(el).has('blue')) {
         if (t === 'shift') shift = true;
         if (t === 'space') wantSpace = true;
         if (t === 'enter') wantEnter = true;
       }
     }
 
-    const hits = [];
+    let hits = [];
     for (const el of singles) {
-      const box = blueAncestor(el);
-      if (box) hits.push({ el, box });
+      const k = kindsFor(el);
+      if (k.has('red')) { stats.red++; continue; }
+      if (k.has('blue')) hits.push({ el, box: capOf(el) });
     }
+
     if (!hits.length && singles.length > 20) {
-      // Fallback: the highlighted key is the one whose styling differs from all the others.
+      // Fallback: key whose styling differs from nearly all others (never a red one)
       const sig = (n) => {
         const cs = getComputedStyle(n);
         return [cs.backgroundColor, cs.backgroundImage === 'none' ? '' : cs.backgroundImage.slice(0, 80),
@@ -78,24 +120,28 @@ function readState() {
       const counts = Array.from({ length: LEVELS }, () => new Map());
       sigs.forEach((sg) => sg.forEach((x, i) => counts[i].set(x, (counts[i].get(x) || 0) + 1)));
       const modal = counts.map((m) => Math.max(0, ...m.values()));
+      const rare = [];
       for (let i = 0; i < singles.length; i++) {
+        if (kindsFor(singles[i]).has('red')) continue;
         for (let L = 0; L < chains[i].length; L++) {
-          if (counts[L].get(sigs[i][L]) <= 2 && modal[L] >= 10) { hits.push({ el: singles[i], box: chains[i][L] }); break; }
+          if (counts[L].get(sigs[i][L]) <= 2 && modal[L] >= 10) { rare.push({ el: singles[i], box: capOf(singles[i]) }); break; }
         }
       }
+      // only trust it if every rare key is the same character (otherwise: unsure, type nothing)
+      if (rare.length && new Set(rare.map((h) => text(h.el))).size === 1) hits = rare;
       stats.byRarity = hits.length;
     }
     stats.highlighted = hits.length;
 
     let ch = null;
     if (hits.length) {
-      hits.sort((a, b) => area(a.box) - area(b.box));
+      hits.sort((x, y) => area(x.box) - area(y.box));
       const { el, box } = hits[0];
       const inBox = singles.filter((s) => box.contains(s));
       let pick = el;
       if (inBox.length === 2) {
-        // key with two labels (e.g. "!" over "1"): lower one is the normal char
-        inBox.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+        // key with two labels (e.g. "!" over "1"): the lower one is the normal char
+        inBox.sort((x, y) => x.getBoundingClientRect().top - y.getBoundingClientRect().top);
         pick = shift ? inBox[0] : inBox[1];
       }
       ch = text(pick);
@@ -265,7 +311,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     } catch (_) {}
     const frames = lastStats.slice(0, 6).map((s) =>
       ' - ' + (s.error ? 'error: ' + s.error : s.url + ' | single-char elements: ' + s.singles +
-      ' | highlighted: ' + s.highlighted + (s.byRarity !== undefined ? ' (by style: ' + s.byRarity + ')' : '') + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
+      ' | highlighted: ' + s.highlighted + (s.byRarity !== undefined ? ' (by style: ' + s.byRarity + ')' : '') + ' | red skipped: ' + s.red + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
     let extra = '';
     if (sent === 0) {
       try {
