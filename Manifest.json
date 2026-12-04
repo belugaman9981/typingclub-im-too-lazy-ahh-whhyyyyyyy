@@ -1,20 +1,10 @@
 {
   "manifest_version": 3,
   "name": "Auto Typer",
-  "version": "1.0",
+  "version": "2.0",
   "description": "Click the icon on a typing lesson to auto-type it. Click again to stop.",
-  "permissions": [
-    "debugger",
-    "scripting",
-    "activeTab"
-  ],
-  "host_permissions": [
-    "https://*.typingclub.com/*"
-  ],
-  "background": {
-    "service_worker": "background.js"
-  },
-  "action": {
-    "default_title": "Start / stop auto-typing"
-  }
+  "permissions": ["debugger", "scripting", "activeTab"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Start / stop auto-typing" }
 }
