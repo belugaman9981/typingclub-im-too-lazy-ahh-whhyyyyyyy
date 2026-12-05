@@ -1,6 +1,6 @@
 // ---- Settings you can tweak ----
 const WPM = 60;                 // average speed (try 40-90; higher = more chance of mistakes)
-const STABLE_MS = 60;           // pause before the double-check read (lower = faster, riskier)
+const STABLE_MS = 40;           // pause before the double-check read (lower = faster, riskier)
 const JITTER = 0.5;             // 0 = robotic, 0.5 = +/-50% random delay per key
 const START_DELAY_MS = 1000;    // wait after clicking before typing starts
 const GIVE_UP_AFTER_MS = 8000;  // stop if no highlighted key is seen for this long
@@ -140,7 +140,7 @@ function readState() {
     } else if (wantSpace) ch = ' ';
     else if (wantEnter) ch = '\n';
 
-    return { ch, stats };
+    return { ch, strength: stats.strength || 0, stats };
   } catch (e) {
     stats.error = String(e);
     return { ch: null, stats };
@@ -269,16 +269,32 @@ async function withReattach(target, tabId, fn) {
   }
 }
 
+const lessonFrames = new Map();   // tabId -> frameId of the lesson (so we read one frame, not all)
+let pollMs = 0, pollN = 0;
+
 async function poll(tabId) {
+  const cached = lessonFrames.get(tabId);
+  const target = cached !== undefined ? { tabId, frameIds: [cached] } : { tabId, allFrames: true };
+  const t = Date.now();
   let res = [];
   try {
-    res = await chrome.scripting.executeScript({ target: { tabId, allFrames: true }, func: readState });
+    res = await chrome.scripting.executeScript({ target, func: readState });
   } catch (e) {
-    return { ch: null, stats: [{ error: String(e) }] };
+    lessonFrames.delete(tabId);
+    return { ch: null, strength: 0, stats: [{ error: String(e) }] };
   }
+  pollMs += Date.now() - t; pollN++;
   const stats = res.map((r) => r.result && r.result.stats).filter(Boolean);
+  if (cached === undefined) {
+    const best = res
+      .filter((r) => r.result && r.result.stats.singles > 20)
+      .sort((x, y) => y.result.stats.singles - x.result.stats.singles)[0];
+    if (best) lessonFrames.set(tabId, best.frameId);
+  } else if (!res[0] || !res[0].result || res[0].result.stats.singles <= 20) {
+    lessonFrames.delete(tabId);      // lesson frame changed: search all frames next time
+  }
   const hit = res.find((r) => r.result && r.result.ch);
-  return { ch: hit ? hit.result.ch : null, stats };
+  return { ch: hit ? hit.result.ch : null, strength: hit ? hit.result.strength : 0, stats };
 }
 
 // ===== main =====
@@ -291,6 +307,8 @@ chrome.action.onClicked.addListener(async (tab) => {
   let sent = 0, lastCh = '', reason = '', lastStats = [];
   try {
     detachReasons.delete(tab.id);
+    lessonFrames.delete(tab.id);
+    pollMs = 0; pollN = 0;
     await chrome.debugger.attach(target, '1.3');
     await send(target, 'Emulation.setFocusEmulationEnabled', { enabled: true });
     await sleep(START_DELAY_MS);
@@ -307,6 +325,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     await sleep(300);
 
     const baseDelay = 60000 / (WPM * 5);
+    const typingStart = Date.now();
     let lastFound = Date.now();
     let redStreak = 0;
     while (running.has(tab.id)) {
@@ -328,7 +347,8 @@ chrome.action.onClicked.addListener(async (tab) => {
       lastFound = Date.now();
       await sleep(STABLE_MS);                   // re-read: only type if the highlight is stable
       const st2 = await poll(tab.id);
-      if (st2.ch !== st.ch) continue;
+      // skip if the key changed or its brightness is still changing (mid-fade)
+      if (st2.ch !== st.ch || Math.abs(st2.strength - st.strength) > 0.04 * Math.max(st.strength, 1)) continue;
       await withReattach(target, tab.id, () => sendChar(target, st.ch));
       sent++; lastCh = st.ch;
       // only wait for what's left of this key's time slot (reading the page already used some)
@@ -357,6 +377,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       target: { tabId: tab.id }, func: showToast,
       args: ['Auto Typer report\n' +
         'keys sent: ' + sent + ' (last: ' + JSON.stringify(lastCh) + ')\n' +
+        'speed: ' + (sent ? Math.round(sent / 5 / ((Date.now() - typingStart) / 60000)) : 0) + ' WPM overall, avg page read: ' + (pollN ? Math.round(pollMs / pollN) : 0) + ' ms\n' +
         'ended: ' + reason + '\n' +
         'page received: ' + n + ' keydowns (' + trusted + ' trusted)\n' +
         'last key seen: ' + (last || 'none') + '\n' +
