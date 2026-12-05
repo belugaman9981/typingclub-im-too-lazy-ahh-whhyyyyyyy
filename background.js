@@ -1,5 +1,6 @@
 // ---- Settings you can tweak ----
-const WPM = 40;                 // average speed
+const WPM = 60;                 // average speed (try 40-90; higher = more chance of mistakes)
+const STABLE_MS = 60;           // pause before the double-check read (lower = faster, riskier)
 const JITTER = 0.5;             // 0 = robotic, 0.5 = +/-50% random delay per key
 const START_DELAY_MS = 1000;    // wait after clicking before typing starts
 const GIVE_UP_AFTER_MS = 8000;  // stop if no highlighted key is seen for this long
@@ -309,6 +310,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     let lastFound = Date.now();
     let redStreak = 0;
     while (running.has(tab.id)) {
+      const t0 = Date.now();
       const st = await poll(tab.id);
       lastStats = st.stats;
       const redNow = Math.max(0, ...st.stats.map((x) => (x && x.red) || 0));
@@ -324,12 +326,13 @@ chrome.action.onClicked.addListener(async (tab) => {
         continue;
       }
       lastFound = Date.now();
-      await sleep(120);                         // re-read: only type if the highlight is stable
+      await sleep(STABLE_MS);                   // re-read: only type if the highlight is stable
       const st2 = await poll(tab.id);
       if (st2.ch !== st.ch) continue;
       await withReattach(target, tab.id, () => sendChar(target, st.ch));
       sent++; lastCh = st.ch;
-      await sleep(baseDelay * (1 + (Math.random() * 2 - 1) * JITTER));
+      // only wait for what's left of this key's time slot (reading the page already used some)
+      await sleep(Math.max(0, baseDelay * (1 + (Math.random() * 2 - 1) * JITTER) - (Date.now() - t0)));
     }
     if (!reason) reason = 'stopped by you';
 
