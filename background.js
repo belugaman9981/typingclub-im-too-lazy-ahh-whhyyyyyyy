@@ -201,6 +201,33 @@ function gameProbe() {
   return out;
 }
 
+// Install the canvas text hook in the page's MAIN world. The manifest content
+// script should install it at document_start, but this runtime fallback also
+// covers game frames that appear after the tab has loaded or were missed.
+function installGameHook() {
+  if (window.__atHooked) return true;
+  window.__atHooked = true;
+  const log = (window.__atText = []);
+  const wrap = (proto, name) => {
+    if (!proto || typeof proto[name] !== 'function') return;
+    const orig = proto[name];
+    proto[name] = function (text, ...rest) {
+      try {
+        const value = String(text).trim();
+        if (value.length === 1) {
+          log.push({ t: performance.now(), s: value });
+          if (log.length > 300) log.shift();
+        }
+      } catch (_) {}
+      return orig.call(this, text, ...rest);
+    };
+  };
+  for (const C of [window.CanvasRenderingContext2D, window.OffscreenCanvasRenderingContext2D]) {
+    if (C) { wrap(C.prototype, 'fillText'); wrap(C.prototype, 'strokeText'); }
+  }
+  return true;
+}
+
 // Runs in the game's own JS world: returns letters drawn since sinceT.
 function readGameLog(sinceT) {
   const log = window.__atText;
@@ -323,6 +350,9 @@ async function pollGame(tabId) {
   if (!g) {
     if (Date.now() - lastGameScan < 1500) return [];
     lastGameScan = Date.now();
+    // Do not rely exclusively on manifest content_scripts: explicitly install
+    // the hook in every currently available frame before checking its log.
+    await injectEach(tabId, installGameHook, [], 'MAIN');
     const res = await injectEach(tabId, readGameLog, [-1], 'MAIN');
     const hit = res
       .filter((r) => r.result && r.result.hooked && r.result.entries.length)
