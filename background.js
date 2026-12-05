@@ -1,6 +1,6 @@
 // ---- Settings you can tweak ----
 const WPM = 60;                 // average speed (try 40-90; higher = more chance of mistakes)
-const STABLE_MS = 100;          // wait for the highlighted key to settle before typing
+const STABLE_MS = 40;           // pause before the double-check read (lower = faster, riskier)
 const JITTER = 0.5;             // 0 = robotic, 0.5 = +/-50% random delay per key
 const START_DELAY_MS = 1000;    // wait after clicking before typing starts
 const GIVE_UP_AFTER_MS = 8000;  // stop if no highlighted key is seen for this long
@@ -364,24 +364,17 @@ async function poll(tabId) {
     return { ch: null, strength: 0, stats: [{ error: String(e) }] };
   }
   pollMs += Date.now() - t; pollN++;
-  let chosen = null;
+  const stats = res.map((r) => r.result && r.result.stats).filter(Boolean);
   if (cached === undefined) {
-    // Select the frame containing the lesson keyboard, then use ONLY that
-    // frame for both key detection and red-error safety checks.
-    chosen = res
+    const best = res
       .filter((r) => r.result && r.result.stats.singles > 20)
-      .sort((x, y) => y.result.stats.singles - x.result.stats.singles)[0] || null;
-    if (chosen) lessonFrames.set(tabId, chosen.frameId);
-  } else {
-    chosen = res.find((r) => r.frameId === cached && r.result) || null;
-    if (!chosen || chosen.result.stats.singles <= 20) {
-      lessonFrames.delete(tabId); // lesson frame changed: search all frames next time
-      chosen = null;
-    }
+      .sort((x, y) => y.result.stats.singles - x.result.stats.singles)[0];
+    if (best) lessonFrames.set(tabId, best.frameId);
+  } else if (!res[0] || !res[0].result || res[0].result.stats.singles <= 20) {
+    lessonFrames.delete(tabId);      // lesson frame changed: search all frames next time
   }
-  const stats = chosen && chosen.result ? [chosen.result.stats] : [];
-  const hit = chosen && chosen.result && chosen.result.ch ? chosen.result : null;
-  return { ch: hit ? hit.ch : null, strength: hit ? hit.strength : 0, stats };
+  const hit = res.find((r) => r.result && r.result.ch);
+  return { ch: hit ? hit.result.ch : null, strength: hit ? hit.result.strength : 0, stats };
 }
 
 // ===== main =====
@@ -458,23 +451,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       if (st2.ch !== st.ch || Math.abs(st2.strength - st.strength) > 0.04 * Math.max(st.strength, 1)) continue;
       await withReattach(target, tab.id, () => sendChar(target, st.ch));
       sent++; lastCh = st.ch;
-
-      // Do not resend a key just because its highlight remains visible.
-      // Wait until the lesson advances (including a brief no-highlight gap).
-      // This also permits consecutive identical letters after the gap.
-      const transitionDeadline = Date.now() + 1500;
-      let advanced = false;
-      while (running.has(tab.id) && Date.now() < transitionDeadline) {
-        await sleep(50);
-        const next = await poll(tab.id);
-        lastStats = next.stats;
-        if (next.ch !== st.ch) { advanced = true; break; }
-      }
-      if (!advanced) {
-        reason = 'highlight did not advance after key ' + JSON.stringify(st.ch) + ' - paused to avoid duplicate typing';
-        break;
-      }
-      // retain the configured pacing, but never type the same unchanged highlight twice
+      // only wait for what's left of this key's time slot (reading the page already used some)
       await sleep(Math.max(0, baseDelay * (1 + (Math.random() * 2 - 1) * JITTER) - (Date.now() - t0)));
     }
     if (!reason) reason = 'stopped by you';
