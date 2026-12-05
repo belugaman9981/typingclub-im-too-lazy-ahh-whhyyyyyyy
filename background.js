@@ -195,7 +195,17 @@ function gameProbe() {
   out.text = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 60);
   out.globals = ['Phaser', 'PIXI', 'createjs', 'game', 'Game', 'cc', 'THREE', 'BABYLON', 'Howl', 'jQuery']
     .filter((k) => { try { return typeof window[k] !== 'undefined'; } catch (e) { return false; } });
+  out.hooked = !!window.__atHooked;
+  out.logged = (window.__atText || []).length;
+  out.last = (window.__atText || []).slice(-8).map((e) => e.s).join('');
   return out;
+}
+
+// Runs in the game's own JS world: returns letters drawn since sinceT.
+function readGameLog(sinceT) {
+  const log = window.__atText;
+  if (!log) return { hooked: false, entries: [], now: 0 };
+  return { hooked: true, now: performance.now(), entries: log.filter((e) => e.t > sinceT) };
 }
 
 function installProbe() {
@@ -304,6 +314,39 @@ async function injectEach(tabId, func, args, world) {
   return out;
 }
 
+const gameFrames = new Map();   // tabId -> { frameId, lastT } for frames where the hook sees letters
+let lastGameScan = 0;
+
+// Returns the letters the game has drawn since we last looked.
+async function pollGame(tabId) {
+  let g = gameFrames.get(tabId);
+  if (!g) {
+    if (Date.now() - lastGameScan < 1500) return [];
+    lastGameScan = Date.now();
+    const res = await injectEach(tabId, readGameLog, [-1], 'MAIN');
+    const hit = res
+      .filter((r) => r.result && r.result.hooked && r.result.entries.length)
+      .sort((x, y) => y.result.entries.length - x.result.entries.length)[0];
+    if (!hit) return [];
+    const all = hit.result.entries;
+    gameFrames.set(tabId, { frameId: hit.frameId, lastT: all[all.length - 1].t });
+    // first contact: only a letter drawn in the last few seconds (the one on screen now)
+    return all.filter((e) => hit.result.now - e.t < 3000).slice(-1);
+  }
+  try {
+    const [r] = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [g.frameId] }, func: readGameLog, args: [g.lastT], world: 'MAIN',
+    });
+    if (!r || !r.result || !r.result.hooked) { gameFrames.delete(tabId); return []; }
+    const entries = r.result.entries;
+    if (entries.length) g.lastT = entries[entries.length - 1].t;
+    return entries;
+  } catch (e) {
+    gameFrames.delete(tabId);
+    return [];
+  }
+}
+
 const lessonFrames = new Map();   // tabId -> frameId of the lesson (so we read one frame, not all)
 let pollMs = 0, pollN = 0;
 
@@ -345,6 +388,8 @@ chrome.action.onClicked.addListener(async (tab) => {
   try {
     detachReasons.delete(tab.id);
     lessonFrames.delete(tab.id);
+    gameFrames.delete(tab.id);
+    lastGameScan = 0;
     pollMs = 0; pollN = 0;
     await chrome.debugger.attach(target, '1.3');
     await send(target, 'Emulation.setFocusEmulationEnabled', { enabled: true });
@@ -367,6 +412,24 @@ chrome.action.onClicked.addListener(async (tab) => {
     let redStreak = 0;
     while (running.has(tab.id)) {
       const t0 = Date.now();
+
+      // Games: type each letter the game draws (read via the canvas-text hook)
+      const gameLetters = await pollGame(tab.id);
+      if (gameLetters.length) {
+        for (const e of gameLetters) {
+          if (!running.has(tab.id)) break;
+          await withReattach(target, tab.id, () => sendChar(target, e.s));
+          sent++; lastCh = e.s; lastFound = Date.now();
+          await sleep(baseDelay * (1 + (Math.random() * 2 - 1) * JITTER));
+        }
+        continue;
+      }
+      if (gameFrames.has(tab.id)) {            // game frame found: wait for the next letter
+        if (Date.now() - lastFound > 30000) { reason = 'no new letters from the game for 30s'; break; }
+        await sleep(30);
+        continue;
+      }
+
       const st = await poll(tab.id);
       lastStats = st.stats;
       const redNow = Math.max(0, ...st.stats.map((x) => (x && x.red) || 0));
@@ -415,7 +478,8 @@ chrome.action.onClicked.addListener(async (tab) => {
         const lines = gp.map((d) => d.result).filter(Boolean).map((r) =>
           ' - ' + r.url + ' | canvas ' + JSON.stringify(r.canvases) + ' | imgs ' + r.imgs + ' | svg ' + r.svgs +
           ' | shadow ' + r.shadows + ' | els ' + r.elements + ' | globals ' + JSON.stringify(r.globals) +
-          ' | text ' + JSON.stringify(r.text));
+          ' | text ' + JSON.stringify(r.text) +
+          ' | hook ' + (r.hooked ? 'ON, drawn ' + r.logged + ', last ' + JSON.stringify(r.last) : 'off'));
         extra += '\nGame probe:\n' + lines.concat(errs).join('\n');
       } catch (_) {}
     }
