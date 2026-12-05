@@ -285,6 +285,25 @@ async function withReattach(target, tabId, fn) {
   }
 }
 
+// Runs func in every frame separately, so one frame that can't be injected doesn't break the rest.
+async function injectEach(tabId, func, args, world) {
+  let frames = [];
+  try { frames = (await chrome.webNavigation.getAllFrames({ tabId })) || []; } catch (_) {}
+  if (!frames.length) frames = [{ frameId: 0 }];
+  const out = [];
+  await Promise.all(frames.map(async (f) => {
+    try {
+      const opts = { target: { tabId, frameIds: [f.frameId] }, func, args: args || [] };
+      if (world) opts.world = world;
+      const [r] = await chrome.scripting.executeScript(opts);
+      if (r) out.push(r);
+    } catch (e) {
+      out.push({ frameId: f.frameId, error: String(e).slice(0, 90) });
+    }
+  }));
+  return out;
+}
+
 const lessonFrames = new Map();   // tabId -> frameId of the lesson (so we read one frame, not all)
 let pollMs = 0, pollN = 0;
 
@@ -294,7 +313,9 @@ async function poll(tabId) {
   const t = Date.now();
   let res = [];
   try {
-    res = await chrome.scripting.executeScript({ target, func: readState });
+    res = cached !== undefined
+      ? await chrome.scripting.executeScript({ target, func: readState })
+      : (await injectEach(tabId, readState)).filter((r) => r.result);
   } catch (e) {
     lessonFrames.delete(tabId);
     return { ch: null, strength: 0, stats: [{ error: String(e) }] };
@@ -329,7 +350,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     await send(target, 'Emulation.setFocusEmulationEnabled', { enabled: true });
     await sleep(START_DELAY_MS);
 
-    try { await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: installProbe }); } catch (_) {}
+    try { await injectEach(tab.id, installProbe); } catch (_) {}
 
     // click the lesson area so it has focus
     try {
@@ -375,8 +396,8 @@ chrome.action.onClicked.addListener(async (tab) => {
     // report
     let n = 0, trusted = 0, last = '';
     try {
-      const probes = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: readProbe });
-      for (const p of probes) { n += p.result.n; trusted += p.result.trusted; if (p.result.last) last = p.result.last; }
+      const probes = await injectEach(tab.id, readProbe);
+      for (const p of probes) { if (!p.result) continue; n += p.result.n; trusted += p.result.trusted; if (p.result.last) last = p.result.last; }
     } catch (_) {}
     const frames = lastStats.slice(0, 6).map((s) =>
       ' - ' + (s.error ? 'error: ' + s.error : s.url + ' | single-char elements: ' + s.singles +
@@ -384,17 +405,18 @@ chrome.action.onClicked.addListener(async (tab) => {
     let extra = '';
     if (sent === 0) {
       try {
-        const dumps = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: dumpDom });
+        const dumps = await injectEach(tab.id, dumpDom);
         const txt = dumps.map((d) => d.result).filter(Boolean).join('\n');
         if (txt) extra = '\nDOM dump:\n' + txt.slice(0, 3500);
       } catch (_) {}
       try {
-        const gp = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: gameProbe, world: 'MAIN' });
+        const gp = await injectEach(tab.id, gameProbe, [], 'MAIN');
+        const errs = gp.filter((d) => d.error).map((d) => ' - frame ' + d.frameId + ' not inspectable: ' + d.error);
         const lines = gp.map((d) => d.result).filter(Boolean).map((r) =>
           ' - ' + r.url + ' | canvas ' + JSON.stringify(r.canvases) + ' | imgs ' + r.imgs + ' | svg ' + r.svgs +
           ' | shadow ' + r.shadows + ' | els ' + r.elements + ' | globals ' + JSON.stringify(r.globals) +
           ' | text ' + JSON.stringify(r.text));
-        extra += '\nGame probe:\n' + lines.join('\n');
+        extra += '\nGame probe:\n' + lines.concat(errs).join('\n');
       } catch (_) {}
     }
     await chrome.scripting.executeScript({
