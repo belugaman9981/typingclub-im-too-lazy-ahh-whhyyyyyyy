@@ -182,6 +182,22 @@ function dumpDom() {
   return out.join('\n');
 }
 
+// Describes how a game frame is built (canvas? engine globals? text?).
+function gameProbe() {
+  const out = { url: location.href.slice(0, 60) };
+  out.canvases = [...document.querySelectorAll('canvas')].map((c) => c.width + 'x' + c.height).slice(0, 3);
+  out.imgs = document.images.length;
+  out.svgs = document.querySelectorAll('svg').length;
+  out.elements = document.querySelectorAll('*').length;
+  let shadows = 0;
+  for (const el of document.querySelectorAll('*')) if (el.shadowRoot) shadows++;
+  out.shadows = shadows;
+  out.text = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 60);
+  out.globals = ['Phaser', 'PIXI', 'createjs', 'game', 'Game', 'cc', 'THREE', 'BABYLON', 'Howl', 'jQuery']
+    .filter((k) => { try { return typeof window[k] !== 'undefined'; } catch (e) { return false; } });
+  return out;
+}
+
 function installProbe() {
   if (window.__atProbe) { Object.assign(window.__atProbe, { n: 0, trusted: 0, last: '' }); return; }
   const p = (window.__atProbe = { n: 0, trusted: 0, last: '' });
@@ -199,7 +215,7 @@ function showToast(msg) {
   if (old) old.remove();
   const d = document.createElement('div');
   d.id = '__at_toast';
-  d.style.cssText = 'position:fixed;left:12px;bottom:12px;z-index:2147483647;max-width:760px;max-height:70vh;overflow:auto;' +
+  d.style.cssText = 'position:fixed;left:12px;top:12px;z-index:2147483647;max-width:760px;max-height:70vh;overflow:auto;' +
     'background:#111;color:#0f0;font:12px/1.4 monospace;padding:10px 12px;border-radius:6px;white-space:pre-wrap;';
   d.textContent = msg;
   d.onclick = () => d.remove();
@@ -371,6 +387,14 @@ chrome.action.onClicked.addListener(async (tab) => {
         const dumps = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: dumpDom });
         const txt = dumps.map((d) => d.result).filter(Boolean).join('\n');
         if (txt) extra = '\nDOM dump:\n' + txt.slice(0, 3500);
+      } catch (_) {}
+      try {
+        const gp = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: gameProbe, world: 'MAIN' });
+        const lines = gp.map((d) => d.result).filter(Boolean).map((r) =>
+          ' - ' + r.url + ' | canvas ' + JSON.stringify(r.canvases) + ' | imgs ' + r.imgs + ' | svg ' + r.svgs +
+          ' | shadow ' + r.shadows + ' | els ' + r.elements + ' | globals ' + JSON.stringify(r.globals) +
+          ' | text ' + JSON.stringify(r.text));
+        extra += '\nGame probe:\n' + lines.join('\n');
       } catch (_) {}
     }
     await chrome.scripting.executeScript({
