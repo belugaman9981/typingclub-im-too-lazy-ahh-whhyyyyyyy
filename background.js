@@ -433,12 +433,14 @@ chrome.action.onClicked.addListener(async (tab) => {
       const st = await poll(tab.id);
       lastStats = st.stats;
       const redNow = Math.max(0, ...st.stats.map((x) => (x && x.red) || 0));
-      if (redNow > 0) {
+      // Red can be a permanent finger-colour on the keyboard, so it only matters
+      // when there is no clear blue key to press.
+      if (st.ch) redStreak = 0;
+      else if (redNow > 0) {
         if (++redStreak > 6) { reason = 'red error keys on screen - stopped to protect the lesson'; break; }
         await sleep(250);
         continue;
       }
-      redStreak = 0;
       if (!st.ch) {
         if (Date.now() - lastFound > GIVE_UP_AFTER_MS) { reason = 'no highlighted key found for ' + GIVE_UP_AFTER_MS / 1000 + 's'; break; }
         await sleep(250);
