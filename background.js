@@ -59,7 +59,15 @@ function readState() {
     };
     const addKinds = (el, set) => {
       const cs = getComputedStyle(el);
-      for (const c of [cs.backgroundColor, cs.fill]) { const k = kind(c); if (k) set.add(k); }
+      for (const c of [cs.backgroundColor, cs.fill]) {
+        const k = kind(c);
+        if (!k) continue;
+        set.add(k);
+        if (k === 'blue') {
+          const q = parse(c);
+          set.strength = Math.max(set.strength || 0, q.a * (Math.max(q.r, q.g, q.b) - Math.min(q.r, q.g, q.b)));
+        }
+      }
     };
     // colours on the element, its parents, and everything painted under its centre
     const kindsFor = (el) => {
@@ -103,64 +111,31 @@ function readState() {
     for (const el of singles) {
       const k = kindsFor(el);
       if (k.has('red')) { stats.red++; continue; }
-      if (k.has('blue')) hits.push({ el, box: capOf(el) });
+      if (k.has('blue')) hits.push({ el, box: capOf(el), strength: k.strength || 0 });
     }
 
-    if (!hits.length && singles.length > 20) {
-      // Fallback: key whose styling differs from nearly all others (never a red one)
-      const sig = (n) => {
-        const cs = getComputedStyle(n);
-        return [cs.backgroundColor, cs.backgroundImage === 'none' ? '' : cs.backgroundImage.slice(0, 80),
-          cs.boxShadow === 'none' ? '' : cs.boxShadow.slice(0, 80), cs.opacity, cs.color, cs.fontWeight,
-          cs.transform === 'none' ? '' : cs.transform, cs.borderTopColor].join('|');
-      };
-      const LEVELS = 4;
-      const chains = singles.map((el) => {
-        const arr = []; let n = el;
-        for (let i = 0; i < LEVELS && n && n !== document.body; i++, n = n.parentElement) arr.push(n);
-        return arr;
-      });
-      const sigs = chains.map((c) => c.map(sig));
-      const counts = Array.from({ length: LEVELS }, () => new Map());
-      sigs.forEach((sg) => sg.forEach((x, i) => counts[i].set(x, (counts[i].get(x) || 0) + 1)));
-      const modal = counts.map((m) => Math.max(0, ...m.values()));
-      const rare = [];
-      for (let i = 0; i < singles.length; i++) {
-        if (kindsFor(singles[i]).has('red')) continue;
-        for (let L = 0; L < chains[i].length; L++) {
-          if (counts[L].get(sigs[i][L]) <= 2 && modal[L] >= 10) { rare.push({ el: singles[i], box: capOf(singles[i]) }); break; }
-        }
-      }
-      // only trust it if every rare key is the same character (otherwise: unsure, type nothing)
-      if (rare.length && new Set(rare.map((h) => text(h.el))).size === 1) hits = rare;
-      stats.byRarity = hits.length;
-    }
     stats.highlighted = hits.length;
 
     let ch = null;
     if (hits.length) {
-      hits.sort((x, y) => area(x.box) - area(y.box));
-      const { el, box } = hits[0];
-      const inBox = singles.filter((s) => box.contains(s));
-      let pick = el;
-      if (inBox.length === 2) {
-        // key with two labels (e.g. ":" and ";"): decide by meaning, not by position
+      const maxS = Math.max(...hits.map((h) => h.strength));
+      stats.strength = Math.round(maxS);
+      if (maxS >= 60) {                       // ignore keys that are only faintly lit (mid-fade)
+        const strong = hits.filter((h) => h.strength >= maxS * 0.85);
         const SH = { '!':'1','@':'2','#':'3','$':'4','%':'5','^':'6','&':'7','*':'8','(':'9',')':'0',
           '_':'-','+':'=','{':'[','}':']','|':'\\',':':';','"':"'",'<':',','>':'.','?':'/','~':'`' };
-        const [p1, q1] = inBox;
-        const tp = text(p1), tq = text(q1);
-        let base, shifted;
-        if (SH[tp] === tq) { shifted = p1; base = q1; }
-        else if (SH[tq] === tp) { shifted = q1; base = p1; }
-        else {
-          inBox.sort((x, y) => x.getBoundingClientRect().top - y.getBoundingClientRect().top);
-          shifted = inBox[0]; base = inBox[1];
+        const norm = (c) => (/[a-z]/i.test(c) ? c.toLowerCase() : c);
+        const uniq = [...new Set(strong.map((h) => norm(text(h.el))))];
+        stats.chars = uniq.join('').slice(0, 12);
+        // two-label keys light up together: choose by meaning
+        const usable = uniq.filter((c) =>
+          shift ? !uniq.some((x) => SH[x] === c)
+                : !(SH[c] && uniq.includes(SH[c])));
+        if (usable.length === 1) {            // anything ambiguous -> type nothing, look again
+          ch = usable[0];
+          if (shift && /[a-z]/.test(ch)) ch = ch.toUpperCase();
         }
-        pick = shift ? shifted : base;
       }
-      ch = text(pick);
-      // the page may store labels in capitals but draw them lowercase: only use a capital if Shift is highlighted
-      if (/[a-z]/i.test(ch)) ch = shift ? ch.toUpperCase() : ch.toLowerCase();
     } else if (wantSpace) ch = ' ';
     else if (wantEnter) ch = '\n';
 
@@ -332,15 +307,26 @@ chrome.action.onClicked.addListener(async (tab) => {
 
     const baseDelay = 60000 / (WPM * 5);
     let lastFound = Date.now();
+    let redStreak = 0;
     while (running.has(tab.id)) {
       const st = await poll(tab.id);
       lastStats = st.stats;
+      const redNow = Math.max(0, ...st.stats.map((x) => (x && x.red) || 0));
+      if (redNow > 0) {
+        if (++redStreak > 6) { reason = 'red error keys on screen - stopped to protect the lesson'; break; }
+        await sleep(250);
+        continue;
+      }
+      redStreak = 0;
       if (!st.ch) {
         if (Date.now() - lastFound > GIVE_UP_AFTER_MS) { reason = 'no highlighted key found for ' + GIVE_UP_AFTER_MS / 1000 + 's'; break; }
         await sleep(250);
         continue;
       }
       lastFound = Date.now();
+      await sleep(120);                         // re-read: only type if the highlight is stable
+      const st2 = await poll(tab.id);
+      if (st2.ch !== st.ch) continue;
       await withReattach(target, tab.id, () => sendChar(target, st.ch));
       sent++; lastCh = st.ch;
       await sleep(baseDelay * (1 + (Math.random() * 2 - 1) * JITTER));
@@ -355,7 +341,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     } catch (_) {}
     const frames = lastStats.slice(0, 6).map((s) =>
       ' - ' + (s.error ? 'error: ' + s.error : s.url + ' | single-char elements: ' + s.singles +
-      ' | highlighted: ' + s.highlighted + (s.byRarity !== undefined ? ' (by style: ' + s.byRarity + ')' : '') + ' | red skipped: ' + s.red + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
+      ' | highlighted: ' + s.highlighted + (s.byRarity !== undefined ? ' (by style: ' + s.byRarity + ')' : '') + ' | red skipped: ' + s.red + (s.chars ? ' | lit labels: ' + JSON.stringify(s.chars) : '') + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
     let extra = '';
     if (sent === 0) {
       try {
