@@ -1,6 +1,6 @@
 // ---- Settings you can tweak ----
 const WPM = 60;                 // average speed (try 40-90; higher = more chance of mistakes)
-const STABLE_MS = 40;           // pause before the double-check read (lower = faster, riskier)
+const STABLE_MS = 100;          // wait for the highlighted key to settle before typing
 const JITTER = 0.5;             // 0 = robotic, 0.5 = +/-50% random delay per key
 const START_DELAY_MS = 1000;    // wait after clicking before typing starts
 const GIVE_UP_AFTER_MS = 8000;  // stop if no highlighted key is seen for this long
@@ -201,33 +201,6 @@ function gameProbe() {
   return out;
 }
 
-// Install the canvas text hook in the page's MAIN world. The manifest content
-// script should install it at document_start, but this runtime fallback also
-// covers game frames that appear after the tab has loaded or were missed.
-function installGameHook() {
-  if (window.__atHooked) return true;
-  window.__atHooked = true;
-  const log = (window.__atText = []);
-  const wrap = (proto, name) => {
-    if (!proto || typeof proto[name] !== 'function') return;
-    const orig = proto[name];
-    proto[name] = function (text, ...rest) {
-      try {
-        const value = String(text).trim();
-        if (value.length === 1) {
-          log.push({ t: performance.now(), s: value });
-          if (log.length > 300) log.shift();
-        }
-      } catch (_) {}
-      return orig.call(this, text, ...rest);
-    };
-  };
-  for (const C of [window.CanvasRenderingContext2D, window.OffscreenCanvasRenderingContext2D]) {
-    if (C) { wrap(C.prototype, 'fillText'); wrap(C.prototype, 'strokeText'); }
-  }
-  return true;
-}
-
 // Runs in the game's own JS world: returns letters drawn since sinceT.
 function readGameLog(sinceT) {
   const log = window.__atText;
@@ -350,9 +323,6 @@ async function pollGame(tabId) {
   if (!g) {
     if (Date.now() - lastGameScan < 1500) return [];
     lastGameScan = Date.now();
-    // Do not rely exclusively on manifest content_scripts: explicitly install
-    // the hook in every currently available frame before checking its log.
-    await injectEach(tabId, installGameHook, [], 'MAIN');
     const res = await injectEach(tabId, readGameLog, [-1], 'MAIN');
     const hit = res
       .filter((r) => r.result && r.result.hooked && r.result.entries.length)
@@ -394,17 +364,24 @@ async function poll(tabId) {
     return { ch: null, strength: 0, stats: [{ error: String(e) }] };
   }
   pollMs += Date.now() - t; pollN++;
-  const stats = res.map((r) => r.result && r.result.stats).filter(Boolean);
+  let chosen = null;
   if (cached === undefined) {
-    const best = res
+    // Select the frame containing the lesson keyboard, then use ONLY that
+    // frame for both key detection and red-error safety checks.
+    chosen = res
       .filter((r) => r.result && r.result.stats.singles > 20)
-      .sort((x, y) => y.result.stats.singles - x.result.stats.singles)[0];
-    if (best) lessonFrames.set(tabId, best.frameId);
-  } else if (!res[0] || !res[0].result || res[0].result.stats.singles <= 20) {
-    lessonFrames.delete(tabId);      // lesson frame changed: search all frames next time
+      .sort((x, y) => y.result.stats.singles - x.result.stats.singles)[0] || null;
+    if (chosen) lessonFrames.set(tabId, chosen.frameId);
+  } else {
+    chosen = res.find((r) => r.frameId === cached && r.result) || null;
+    if (!chosen || chosen.result.stats.singles <= 20) {
+      lessonFrames.delete(tabId); // lesson frame changed: search all frames next time
+      chosen = null;
+    }
   }
-  const hit = res.find((r) => r.result && r.result.ch);
-  return { ch: hit ? hit.result.ch : null, strength: hit ? hit.result.strength : 0, stats };
+  const stats = chosen && chosen.result ? [chosen.result.stats] : [];
+  const hit = chosen && chosen.result && chosen.result.ch ? chosen.result : null;
+  return { ch: hit ? hit.ch : null, strength: hit ? hit.strength : 0, stats };
 }
 
 // ===== main =====
@@ -481,7 +458,23 @@ chrome.action.onClicked.addListener(async (tab) => {
       if (st2.ch !== st.ch || Math.abs(st2.strength - st.strength) > 0.04 * Math.max(st.strength, 1)) continue;
       await withReattach(target, tab.id, () => sendChar(target, st.ch));
       sent++; lastCh = st.ch;
-      // only wait for what's left of this key's time slot (reading the page already used some)
+
+      // Do not resend a key just because its highlight remains visible.
+      // Wait until the lesson advances (including a brief no-highlight gap).
+      // This also permits consecutive identical letters after the gap.
+      const transitionDeadline = Date.now() + 1500;
+      let advanced = false;
+      while (running.has(tab.id) && Date.now() < transitionDeadline) {
+        await sleep(50);
+        const next = await poll(tab.id);
+        lastStats = next.stats;
+        if (next.ch !== st.ch) { advanced = true; break; }
+      }
+      if (!advanced) {
+        reason = 'highlight did not advance after key ' + JSON.stringify(st.ch) + ' - paused to avoid duplicate typing';
+        break;
+      }
+      // retain the configured pacing, but never type the same unchanged highlight twice
       await sleep(Math.max(0, baseDelay * (1 + (Math.random() * 2 - 1) * JITTER) - (Date.now() - t0)));
     }
     if (!reason) reason = 'stopped by you';
