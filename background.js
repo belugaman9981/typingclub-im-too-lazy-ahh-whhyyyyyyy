@@ -3,6 +3,7 @@ const WPM = 60;                 // average speed (try 40-90; higher = more chanc
 const STABLE_MS = 40;           // pause before the double-check read (lower = faster, riskier)
 const JITTER = 0.5;             // 0 = robotic, 0.5 = +/-50% random delay per key
 const START_DELAY_MS = 1000;    // wait after clicking before typing starts
+const FIRST_CONTACT_REPLAY_MS = 20000; // games: on start, also type letters drawn this long ago (still on screen). Use ~3000 for whack-a-monster style games
 const GIVE_UP_AFTER_MS = 8000;  // stop if no highlighted key is seen for this long
 // --------------------------------
 
@@ -210,6 +211,18 @@ function readGameLog(sinceT) {
   return { hooked: true, now: performance.now(), entries: log.filter((e) => e.t > sinceT) };
 }
 
+function showHud(msg) {
+  const old = document.getElementById('__at_toast');
+  if (old) old.remove();
+  const d = document.createElement('div');
+  d.id = '__at_toast';
+  d.style.cssText = 'position:fixed;left:12px;top:70px;z-index:2147483647;max-width:760px;pointer-events:none;opacity:.9;' +
+    'background:#111;color:#0f0;font:12px/1.4 monospace;padding:10px 12px;border-radius:6px;white-space:pre-wrap;';
+  d.textContent = msg;
+  document.documentElement.appendChild(d);
+  setTimeout(() => d.remove(), 6000);
+}
+
 function installProbe() {
   if (window.__atProbe) { Object.assign(window.__atProbe, { n: 0, trusted: 0, last: '' }); return; }
   const p = (window.__atProbe = { n: 0, trusted: 0, last: '' });
@@ -316,6 +329,21 @@ async function injectEach(tabId, func, args, world) {
   return out;
 }
 
+
+async function hud(tabId, typedLog, sent) {
+  try {
+    const res = await injectEach(tabId, gameProbe, [], 'MAIN');
+    const lines = res
+      .filter((r) => r.result && (r.result.canvases.length || r.result.calls))
+      .map((r) => ' - ' + r.result.url.replace(/^https?:\/\//, '').slice(0, 40) +
+        ' | canvas ' + JSON.stringify(r.result.canvases) + ' | hook ' + (r.result.hooked ? 'on' : 'OFF') +
+        ' | text calls ' + r.result.calls + ' | letters ' + r.result.logged + ' | last ' + JSON.stringify(r.result.last));
+    const msg = 'Auto Typer LIVE  (keys sent: ' + sent + ')\ntyped: ' + JSON.stringify(typedLog.slice(-30)) + '\n' +
+      (lines.join('\n') || ' (no canvas / hook output seen in any frame)');
+    await chrome.scripting.executeScript({ target: { tabId }, func: showHud, args: [msg] });
+  } catch (_) {}
+}
+
 const gameFrames = new Map();   // tabId -> { frameId, lastT } for frames where the hook sees letters
 let lastGameScan = 0;
 
@@ -333,7 +361,7 @@ async function pollGame(tabId) {
     const all = hit.result.entries;
     gameFrames.set(tabId, { frameId: hit.frameId, lastT: all[all.length - 1].t });
     // first contact: only a letter drawn in the last few seconds (the one on screen now)
-    return all.filter((e) => hit.result.now - e.t < 10000).slice(-1);
+    return all.filter((e) => hit.result.now - e.t < FIRST_CONTACT_REPLAY_MS);
   }
   try {
     const [r] = await chrome.scripting.executeScript({
@@ -412,9 +440,12 @@ chrome.action.onClicked.addListener(async (tab) => {
     const typingStart = Date.now();
     let lastFound = Date.now();
     let redStreak = 0;
+    let lastHud = 0;
     try {
     while (running.has(tab.id)) {
       const t0 = Date.now();
+
+      if (Date.now() - lastHud > 2000) { lastHud = Date.now(); await hud(tab.id, typedLog, sent); }
 
       // Games: type each letter the game draws (read via the canvas-text hook)
       const gameLetters = await pollGame(tab.id);
