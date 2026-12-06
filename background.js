@@ -232,6 +232,7 @@ function installProbe() {
     p.last = e.key + ' (keyCode ' + e.keyCode + ') -> ' + (t.tagName || '?') + (t.className ? '.' + String(t.className).slice(0, 40) : '');
   }, true);
 }
+function ensureProbe() { if (!window.__atProbe) installProbe(); }
 function readProbe() {
   return window.__atProbe ? { n: window.__atProbe.n, trusted: window.__atProbe.trusted, last: window.__atProbe.last } : { n: 0, trusted: 0, last: '' };
 }
@@ -338,7 +339,15 @@ async function hud(tabId, typedLog, sent) {
       .map((r) => ' - ' + r.result.url.replace(/^https?:\/\//, '').slice(0, 40) +
         ' | canvas ' + JSON.stringify(r.result.canvases) + ' | hook ' + (r.result.hooked ? 'on' : 'OFF') +
         ' | text calls ' + r.result.calls + ' | letters ' + r.result.logged + ' | last ' + JSON.stringify(r.result.last));
-    const msg = 'Auto Typer LIVE  (keys sent: ' + sent + ')\ntyped: ' + JSON.stringify(typedLog.slice(-30)) + '\n' +
+    let keys = 'none';
+    try {
+      await injectEach(tabId, ensureProbe);
+      const pr = await injectEach(tabId, readProbe);
+      const got = pr.filter((r) => r.result && r.result.n > 0).map((r) =>
+        'frame ' + r.frameId + ': ' + r.result.n + ' keys' + (r.result.last ? ' [' + r.result.last.slice(0, 40) + ']' : ''));
+      if (got.length) keys = got.join(' ; ');
+    } catch (_) {}
+    const msg = 'Auto Typer LIVE  (keys sent: ' + sent + ')\nkeys received by page: ' + keys + '\ntyped: ' + JSON.stringify(typedLog.slice(-30)) + '\n' +
       (lines.join('\n') || ' (no canvas / hook output seen in any frame)');
     await chrome.scripting.executeScript({ target: { tabId }, func: showHud, args: [msg] });
   } catch (_) {}
@@ -359,12 +368,23 @@ function pairsOk(list) {
   }
   return true;
 }
-// Collapse draw-pairs into single letters (keeps a leftover half for the next poll).
+// Turn raw draw records into the letters to type.
 function emitLetters(g, entries) {
-  if (!g.paired) return entries;
-  const list = g.pend ? [g.pend, ...entries] : entries.slice();
-  g.pend = list.length % 2 ? list.pop() : null;
-  return list.filter((_, i) => i % 2 === 0);
+  if (g.paired) {
+    // whole level drawn up front, each letter twice in a row: take every second record
+    const list = g.pend ? [g.pend, ...entries] : entries.slice();
+    g.pend = list.length % 2 ? list.pop() : null;
+    return list.filter((_, i) => i % 2 === 0);
+  }
+  // letters appear one at a time, but the game may draw the same letter several times
+  // within a split second (shadow / outline / refresh): count those as one letter
+  const out = [];
+  for (const e of entries) {
+    if (g.seenS === e.s && e.t - g.seenT < 400) { g.seenT = e.t; continue; }
+    g.seenS = e.s; g.seenT = e.t;
+    out.push(e);
+  }
+  return out;
 }
 
 // Returns the letters the game has drawn since we last looked.
@@ -388,7 +408,7 @@ async function pollGame(tabId) {
     const seed = burst.length >= 10
       ? burst
       : all.filter((e) => hit.result.now - e.t < FIRST_CONTACT_REPLAY_MS);
-    const g2 = { frameId: hit.frameId, lastT: all[all.length - 1].t, paired: seed.length >= 6 && pairsOk(seed), pend: null };
+    const g2 = { frameId: hit.frameId, lastT: all[all.length - 1].t, paired: seed.length >= 6 && pairsOk(seed), pend: null, seenS: null, seenT: -1e9 };
     gameFrames.set(tabId, g2);
     return emitLetters(g2, seed);
   }
