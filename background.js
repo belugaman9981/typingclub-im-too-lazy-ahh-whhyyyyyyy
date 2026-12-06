@@ -4,6 +4,8 @@ const STABLE_MS = 40;           // pause before the double-check read (lower = f
 const JITTER = 0.5;             // 0 = robotic, 0.5 = +/-50% random delay per key
 const START_DELAY_MS = 1000;    // wait after clicking before typing starts
 const FIRST_CONTACT_REPLAY_MS = 8000;  // games that draw letters as they spawn: on start, also type letters drawn this recently
+const GAME_RETRY_MS = 2500;      // games: if no new letter is drawn for this long, type the last letter again (same letter twice in a row is never redrawn). 0 = off
+const GAME_MAX_RETRIES = 12;    // max retries in a row
 const GIVE_UP_AFTER_MS = 8000;  // stop if no highlighted key is seen for this long
 // --------------------------------
 
@@ -200,6 +202,10 @@ function gameProbe() {
   out.logged = (window.__atText || []).length;
   out.last = (window.__atText || []).slice(-6).map((e) => e.s + '@' + e.c).join(' ');
   out.calls = window.__atCalls || 0;
+  out.ctx = [...document.querySelectorAll('canvas')].slice(0, 2).map((c) => {
+    try { return c.getContext('2d') ? '2d' : c.getContext('webgl2') ? 'webgl2' : c.getContext('webgl') ? 'webgl' : '?'; }
+    catch (e) { return '?'; }
+  });
   out.recent = (window.__atAny || []).slice(-6).join(' ');
   return out;
 }
@@ -337,7 +343,7 @@ async function hud(tabId, typedLog, sent) {
     const lines = res
       .filter((r) => r.result && (r.result.canvases.length || r.result.calls))
       .map((r) => ' - ' + r.result.url.replace(/^https?:\/\//, '').slice(0, 40) +
-        ' | canvas ' + JSON.stringify(r.result.canvases) + ' | hook ' + (r.result.hooked ? 'on' : 'OFF') +
+        ' | canvas ' + JSON.stringify(r.result.canvases) + ' ' + JSON.stringify(r.result.ctx) + ' | hook ' + (r.result.hooked ? 'on' : 'OFF') +
         ' | text calls ' + r.result.calls + ' | letters ' + r.result.logged + ' | last ' + JSON.stringify(r.result.last));
     let keys = 'none';
     try {
@@ -405,9 +411,10 @@ async function pollGame(tabId) {
     const burst = all.slice(i);
     // A big burst = the whole level was drawn up front (balloons): type the full list in order.
     // Otherwise letters appear as they spawn: only replay the recent ones.
-    const seed = burst.length >= 10
+    let seed = burst.length >= 10
       ? burst
       : all.filter((e) => hit.result.now - e.t < FIRST_CONTACT_REPLAY_MS);
+    if (!seed.length) seed = all.slice(-1);   // nothing recent: the letter waiting on screen is the last one drawn
     const g2 = { frameId: hit.frameId, lastT: all[all.length - 1].t, paired: seed.length >= 6 && pairsOk(seed), pend: null, seenS: null, seenT: -1e9 };
     gameFrames.set(tabId, g2);
     return emitLetters(g2, seed);
@@ -490,6 +497,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     let lastFound = Date.now();
     let redStreak = 0;
     let lastHud = 0;
+    let lastGameCh = '', lastGameTypeAt = 0, retries = 0;
     try {
     while (running.has(tab.id)) {
       const t0 = Date.now();
@@ -502,12 +510,21 @@ chrome.action.onClicked.addListener(async (tab) => {
         for (const e of gameLetters) {
           if (!running.has(tab.id)) break;
           await withReattach(target, tab.id, () => sendChar(target, e.s));
-          sent++; lastCh = e.s; typedLog += e.s; lastFound = Date.now();
+          sent++; lastCh = e.s; typedLog += e.s; lastFound = Date.now(); lastGameCh = e.s; lastGameTypeAt = Date.now(); retries = 0;
           await sleep(baseDelay * (1 + (Math.random() * 2 - 1) * JITTER));
         }
         continue;
       }
       if (gameFrames.has(tab.id)) {            // game frame found: wait for the next letter
+        const gg = gameFrames.get(tab.id);
+        if (GAME_RETRY_MS > 0 && gg && !gg.paired && lastGameCh && retries < GAME_MAX_RETRIES &&
+            Date.now() - lastGameTypeAt > GAME_RETRY_MS) {
+          // unchanged text isn't redrawn, so the same letter twice in a row is invisible to the hook
+          await withReattach(target, tab.id, () => sendChar(target, lastGameCh));
+          sent++; lastCh = lastGameCh; typedLog += lastGameCh;
+          lastGameTypeAt = Date.now(); lastFound = Date.now(); retries++;
+          continue;
+        }
         if (Date.now() - lastFound > 30000) { reason = 'no new letters from the game for 30s'; break; }
         await sleep(30);
         continue;
