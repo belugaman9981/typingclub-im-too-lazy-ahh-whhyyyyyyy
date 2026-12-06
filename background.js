@@ -197,7 +197,9 @@ function gameProbe() {
     .filter((k) => { try { return typeof window[k] !== 'undefined'; } catch (e) { return false; } });
   out.hooked = !!window.__atHooked;
   out.logged = (window.__atText || []).length;
-  out.last = (window.__atText || []).slice(-8).map((e) => e.s).join('');
+  out.last = (window.__atText || []).slice(-6).map((e) => e.s + '@' + e.c).join(' ');
+  out.calls = window.__atCalls || 0;
+  out.recent = (window.__atAny || []).slice(-6).join(' ');
   return out;
 }
 
@@ -331,7 +333,7 @@ async function pollGame(tabId) {
     const all = hit.result.entries;
     gameFrames.set(tabId, { frameId: hit.frameId, lastT: all[all.length - 1].t });
     // first contact: only a letter drawn in the last few seconds (the one on screen now)
-    return all.filter((e) => hit.result.now - e.t < 3000).slice(-1);
+    return all.filter((e) => hit.result.now - e.t < 10000).slice(-1);
   }
   try {
     const [r] = await chrome.scripting.executeScript({
@@ -384,7 +386,7 @@ chrome.action.onClicked.addListener(async (tab) => {
   if (running.has(tab.id)) { running.delete(tab.id); return; } // second click = stop
   running.add(tab.id);
 
-  let sent = 0, lastCh = '', reason = '', lastStats = [];
+  let sent = 0, lastCh = '', reason = '', lastStats = [], typedLog = '';
   try {
     detachReasons.delete(tab.id);
     lessonFrames.delete(tab.id);
@@ -419,7 +421,7 @@ chrome.action.onClicked.addListener(async (tab) => {
         for (const e of gameLetters) {
           if (!running.has(tab.id)) break;
           await withReattach(target, tab.id, () => sendChar(target, e.s));
-          sent++; lastCh = e.s; lastFound = Date.now();
+          sent++; lastCh = e.s; typedLog += e.s; lastFound = Date.now();
           await sleep(baseDelay * (1 + (Math.random() * 2 - 1) * JITTER));
         }
         continue;
@@ -433,14 +435,12 @@ chrome.action.onClicked.addListener(async (tab) => {
       const st = await poll(tab.id);
       lastStats = st.stats;
       const redNow = Math.max(0, ...st.stats.map((x) => (x && x.red) || 0));
-      // Red can be a permanent finger-colour on the keyboard, so it only matters
-      // when there is no clear blue key to press.
-      if (st.ch) redStreak = 0;
-      else if (redNow > 0) {
+      if (redNow > 0) {
         if (++redStreak > 6) { reason = 'red error keys on screen - stopped to protect the lesson'; break; }
         await sleep(250);
         continue;
       }
+      redStreak = 0;
       if (!st.ch) {
         if (Date.now() - lastFound > GIVE_UP_AFTER_MS) { reason = 'no highlighted key found for ' + GIVE_UP_AFTER_MS / 1000 + 's'; break; }
         await sleep(250);
@@ -452,7 +452,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       // skip if the key changed or its brightness is still changing (mid-fade)
       if (st2.ch !== st.ch || Math.abs(st2.strength - st.strength) > 0.04 * Math.max(st.strength, 1)) continue;
       await withReattach(target, tab.id, () => sendChar(target, st.ch));
-      sent++; lastCh = st.ch;
+      sent++; lastCh = st.ch; typedLog += st.ch;
       // only wait for what's left of this key's time slot (reading the page already used some)
       await sleep(Math.max(0, baseDelay * (1 + (Math.random() * 2 - 1) * JITTER) - (Date.now() - t0)));
     }
@@ -468,7 +468,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       ' - ' + (s.error ? 'error: ' + s.error : s.url + ' | single-char elements: ' + s.singles +
       ' | highlighted: ' + s.highlighted + (s.byRarity !== undefined ? ' (by style: ' + s.byRarity + ')' : '') + ' | red skipped: ' + s.red + (s.chars ? ' | lit labels: ' + JSON.stringify(s.chars) : '') + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
     let extra = '';
-    if (sent === 0) {
+    if (sent === 0 || gameFrames.has(tab.id)) {
       try {
         const dumps = await injectEach(tab.id, dumpDom);
         const txt = dumps.map((d) => d.result).filter(Boolean).join('\n');
@@ -481,7 +481,7 @@ chrome.action.onClicked.addListener(async (tab) => {
           ' - ' + r.url + ' | canvas ' + JSON.stringify(r.canvases) + ' | imgs ' + r.imgs + ' | svg ' + r.svgs +
           ' | shadow ' + r.shadows + ' | els ' + r.elements + ' | globals ' + JSON.stringify(r.globals) +
           ' | text ' + JSON.stringify(r.text) +
-          ' | hook ' + (r.hooked ? 'ON, drawn ' + r.logged + ', last ' + JSON.stringify(r.last) : 'off'));
+          ' | hook ' + (r.hooked ? 'ON, text calls ' + r.calls + ', single chars ' + r.logged + ', last ' + JSON.stringify(r.last) + ', recent ' + JSON.stringify(r.recent) : 'off'));
         extra += '\nGame probe:\n' + lines.concat(errs).join('\n');
       } catch (_) {}
     }
@@ -489,6 +489,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       target: { tabId: tab.id }, func: showToast,
       args: ['Auto Typer report\n' +
         'keys sent: ' + sent + ' (last: ' + JSON.stringify(lastCh) + ')\n' +
+        'typed (last 40): ' + JSON.stringify(typedLog.slice(-40)) + '\n' +
         'speed: ' + (sent ? Math.round(sent / 5 / ((Date.now() - typingStart) / 60000)) : 0) + ' WPM overall, avg page read: ' + (pollN ? Math.round(pollMs / pollN) : 0) + ' ms\n' +
         'ended: ' + reason + '\n' +
         'page received: ' + n + ' keydowns (' + trusted + ' trusted)\n' +
