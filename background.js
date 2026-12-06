@@ -412,6 +412,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     const typingStart = Date.now();
     let lastFound = Date.now();
     let redStreak = 0;
+    try {
     while (running.has(tab.id)) {
       const t0 = Date.now();
 
@@ -455,6 +456,11 @@ chrome.action.onClicked.addListener(async (tab) => {
       sent++; lastCh = st.ch; typedLog += st.ch;
       // only wait for what's left of this key's time slot (reading the page already used some)
       await sleep(Math.max(0, baseDelay * (1 + (Math.random() * 2 - 1) * JITTER) - (Date.now() - t0)));
+    }
+    } catch (e) {
+      // clicking Cancel / X on the yellow banner is a normal way to stop: still show the report
+      if (/cancelled from the yellow banner/.test(String(e))) reason = 'you clicked Cancel / X on the yellow banner';
+      else throw e;
     }
     if (!reason) reason = 'stopped by you';
 
