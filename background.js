@@ -3,7 +3,7 @@ const WPM = 60;                 // average speed (try 40-90; higher = more chanc
 const STABLE_MS = 40;           // pause before the double-check read (lower = faster, riskier)
 const JITTER = 0.5;             // 0 = robotic, 0.5 = +/-50% random delay per key
 const START_DELAY_MS = 1000;    // wait after clicking before typing starts
-const FIRST_CONTACT_REPLAY_MS = 20000; // games: on start, also type letters drawn this long ago (still on screen). Use ~3000 for whack-a-monster style games
+const FIRST_CONTACT_REPLAY_MS = 8000;  // games that draw letters as they spawn: on start, also type letters drawn this recently
 const GIVE_UP_AFTER_MS = 8000;  // stop if no highlighted key is seen for this long
 // --------------------------------
 
@@ -347,6 +347,26 @@ async function hud(tabId, typedLog, sent) {
 const gameFrames = new Map();   // tabId -> { frameId, lastT } for frames where the hook sees letters
 let lastGameScan = 0;
 
+// Some games draw each letter twice in a row (e.g. letter + shadow). Detect that pattern:
+// every run of the same character has an even length.
+function pairsOk(list) {
+  let i = 0;
+  while (i < list.length) {
+    let j = i;
+    while (j < list.length && list[j].s === list[i].s) j++;
+    if ((j - i) % 2) return false;
+    i = j;
+  }
+  return true;
+}
+// Collapse draw-pairs into single letters (keeps a leftover half for the next poll).
+function emitLetters(g, entries) {
+  if (!g.paired) return entries;
+  const list = g.pend ? [g.pend, ...entries] : entries.slice();
+  g.pend = list.length % 2 ? list.pop() : null;
+  return list.filter((_, i) => i % 2 === 0);
+}
+
 // Returns the letters the game has drawn since we last looked.
 async function pollGame(tabId) {
   let g = gameFrames.get(tabId);
@@ -359,9 +379,18 @@ async function pollGame(tabId) {
       .sort((x, y) => y.result.entries.length - x.result.entries.length)[0];
     if (!hit) return [];
     const all = hit.result.entries;
-    gameFrames.set(tabId, { frameId: hit.frameId, lastT: all[all.length - 1].t });
-    // first contact: only a letter drawn in the last few seconds (the one on screen now)
-    return all.filter((e) => hit.result.now - e.t < FIRST_CONTACT_REPLAY_MS);
+    // the most recent burst of drawing (gaps under 2s)
+    let i = all.length - 1;
+    while (i > 0 && all[i].t - all[i - 1].t < 2000) i--;
+    const burst = all.slice(i);
+    // A big burst = the whole level was drawn up front (balloons): type the full list in order.
+    // Otherwise letters appear as they spawn: only replay the recent ones.
+    const seed = burst.length >= 10
+      ? burst
+      : all.filter((e) => hit.result.now - e.t < FIRST_CONTACT_REPLAY_MS);
+    const g2 = { frameId: hit.frameId, lastT: all[all.length - 1].t, paired: seed.length >= 6 && pairsOk(seed), pend: null };
+    gameFrames.set(tabId, g2);
+    return emitLetters(g2, seed);
   }
   try {
     const [r] = await chrome.scripting.executeScript({
@@ -370,7 +399,7 @@ async function pollGame(tabId) {
     if (!r || !r.result || !r.result.hooked) { gameFrames.delete(tabId); return []; }
     const entries = r.result.entries;
     if (entries.length) g.lastT = entries[entries.length - 1].t;
-    return entries;
+    return emitLetters(g, entries);
   } catch (e) {
     gameFrames.delete(tabId);
     return [];
