@@ -2,6 +2,8 @@
 const WPM = 60;                 // average speed (try 40-90; higher = more chance of mistakes)
 const STABLE_MS = 120;          // pause before the double-check read (lower = faster, riskier)
 const JITTER = 0.5;             // 0 = robotic, 0.5 = +/-50% random delay per key
+const MISTAKE_EVERY_WORDS = 25; // make one nearby-key typo roughly this often
+const MISTAKE_WORD_SPREAD = 5;  // randomize the interval by +/- this many words
 const START_DELAY_MS = 1000;    // wait after clicking before typing starts
 const FIRST_CONTACT_REPLAY_MS = 8000;  // games that draw letters as they spawn: on start, also type letters drawn this recently
 const GAME_RETRY_MS = 2500;      // games: if no new letter is drawn for this long, type the last letter again (same letter twice in a row is never redrawn). 0 = off
@@ -408,6 +410,25 @@ const SHIFTED = { '!':'1','@':'2','#':'3','$':'4','%':'5','^':'6','&':'7','*':'8
 const VK = { ';':186,'=':187,',':188,'-':189,'.':190,'/':191,'`':192,'[':219,'\\':220,']':221,"'":222,' ':32 };
 const CODE = { ' ':'Space',';':'Semicolon','=':'Equal',',':'Comma','-':'Minus','.':'Period',
   '/':'Slash','`':'Backquote','[':'BracketLeft','\\':'Backslash',']':'BracketRight',"'":'Quote' };
+const NEARBY_KEYS = {
+  q: 'wa', w: 'qeas', e: 'wrsd', r: 'etdf', t: 'ryfg', y: 'tugh', u: 'yihj', i: 'uojk', o: 'ipkl', p: 'ol',
+  a: 'qwsz', s: 'awedxz', d: 'serfxc', f: 'drtgvc', g: 'ftyhbv', h: 'gyujnb', j: 'huikmn', k: 'jiolm', l: 'kop',
+  z: 'asx', x: 'zscd', c: 'xdfv', b: 'vghn', v: 'cfgb', n: 'bhjm', m: 'njk',
+};
+
+function makeSubtleMistake(ch) {
+  const lower = ch.toLowerCase();
+  const choices = NEARBY_KEYS[lower];
+  if (!choices) return ch;
+  const wrong = choices[Math.floor(Math.random() * choices.length)];
+  return ch === lower ? wrong : wrong.toUpperCase();
+}
+
+function nextMistakeWordTarget(words) {
+  const low = Math.max(1, MISTAKE_EVERY_WORDS - MISTAKE_WORD_SPREAD);
+  const high = MISTAKE_EVERY_WORDS + MISTAKE_WORD_SPREAD;
+  return words + low + Math.floor(Math.random() * (high - low + 1));
+}
 
 function describe(ch) {
   let shift = false, base = ch;
@@ -653,6 +674,26 @@ chrome.action.onClicked.addListener(async (tab) => {
     let lastFound = Date.now();
     let redStreak = 0;
     let redBase = null;   // red marks already on screen when we start (old mistakes) don't count
+    let wordsTyped = 0;
+    let nextMistakeWord = nextMistakeWordTarget(0);
+    const mistakes = [];
+    const typeExpectedChar = async (expected) => {
+      let actual = expected;
+      if (MISTAKE_EVERY_WORDS > 0 && wordsTyped >= nextMistakeWord && /[a-z]/i.test(expected)) {
+        actual = makeSubtleMistake(expected);
+        if (actual !== expected) {
+          mistakes.push(expected + '>' + actual);
+          nextMistakeWord = nextMistakeWordTarget(wordsTyped);
+          redBase = null;   // accept the red mark caused by this intentional typo as the new baseline
+        }
+      }
+      await withReattach(target, tab.id, () => sendChar(target, actual));
+      sent++;
+      lastCh = actual;
+      typedLog += actual;
+      if (/[\s]/.test(expected)) wordsTyped++;
+      return actual;
+    };
     let lastHud = 0;
     let lastGameCh = '', lastGameTypeAt = 0, retries = 0;
     const trace = [];   // what the page showed right after each of the first keys
@@ -702,8 +743,8 @@ chrome.action.onClicked.addListener(async (tab) => {
       if (gameLetters.length) {
         for (const e of gameLetters) {
           if (!running.has(tab.id)) break;
-          await withReattach(target, tab.id, () => sendChar(target, e.s));
-          sent++; lastCh = e.s; typedLog += e.s; lastFound = Date.now(); blindEnters = 0; lastGameCh = e.s; lastGameTypeAt = Date.now(); retries = 0;
+          await typeExpectedChar(e.s);
+          lastFound = Date.now(); blindEnters = 0; lastGameCh = e.s; lastGameTypeAt = Date.now(); retries = 0;
           await sleep(baseDelay * (1 + (Math.random() * 2 - 1) * JITTER));
         }
         continue;
@@ -715,8 +756,7 @@ chrome.action.onClicked.addListener(async (tab) => {
         if (GAME_RETRY_MS > 0 && gg && !gg.paired && lastGameCh && retries < GAME_MAX_RETRIES &&
             Date.now() - lastGameTypeAt > GAME_RETRY_MS) {
           // unchanged text isn't redrawn, so the same letter twice in a row is invisible to the hook
-          await withReattach(target, tab.id, () => sendChar(target, lastGameCh));
-          sent++; lastCh = lastGameCh; typedLog += lastGameCh;
+          await typeExpectedChar(lastGameCh);
           lastGameTypeAt = Date.now(); lastFound = Date.now(); retries++;
           continue;
         }
@@ -750,8 +790,8 @@ chrome.action.onClicked.addListener(async (tab) => {
       const st2 = await poll(tab.id);
       // skip if the key changed or its brightness is still changing (mid-fade)
       if (st2.ch !== st.ch || Math.abs(st2.strength - st.strength) > 0.04 * Math.max(st.strength, 1)) continue;
-      await withReattach(target, tab.id, () => sendChar(target, st.ch));
-      sent++; lastCh = st.ch; typedLog += st.ch; blindEnters = 0;
+      await typeExpectedChar(st.ch);
+      blindEnters = 0;
       // wait until the page shows the key was accepted (a card turns green) or an error appears
       if (st2.green > 0) greenSeen = true;
       if ((st.ch === ' ' || st.ch === '\n' || st.ch === '\t') && (st2.cards || 0) < 3) {
@@ -823,6 +863,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       args: ['Auto Typer report\n' +
         'keys sent: ' + sent + ' (last: ' + JSON.stringify(lastCh) + ')\n' +
         'typed (last 40): ' + JSON.stringify(typedLog.slice(-40)) + '\n' +
+        'subtle mistakes: ' + JSON.stringify(mistakes) + '\n' +
         'buttons clicked: ' + JSON.stringify(clickedLog) + '\n' +
         'enter presses: ' + enterLog + '\n' +
         'after each key: ' + (trace.join(' | ') || 'n/a') + '\n' +
