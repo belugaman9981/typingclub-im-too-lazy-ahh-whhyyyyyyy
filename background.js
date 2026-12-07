@@ -82,6 +82,9 @@ function readState() {
       const stack = document.elementsFromPoint(r.left + r.width / 2, r.top + r.height / 2) || [];
       for (const e of stack.slice(0, 8)) {
         if (e === document.documentElement || e === document.body) continue;
+        const er = e.getBoundingClientRect();
+        // a round glow/ripple around a pressed key (a circle bigger than a key) is not the lit key
+        if (Math.abs(er.width - er.height) < 6 && er.width > 75) continue;
         addKinds(e, set);
       }
       return set;
@@ -499,6 +502,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     let redBase = null;   // red marks already on screen when we start (old mistakes) don't count
     let lastHud = 0;
     let lastGameCh = '', lastGameTypeAt = 0, retries = 0;
+    const trace = [];   // what the page showed right after each of the first keys
     try {
     while (running.has(tab.id)) {
       const t0 = Date.now();
@@ -553,6 +557,12 @@ chrome.action.onClicked.addListener(async (tab) => {
       if (st2.ch !== st.ch || Math.abs(st2.strength - st.strength) > 0.04 * Math.max(st.strength, 1)) continue;
       await withReattach(target, tab.id, () => sendChar(target, st.ch));
       sent++; lastCh = st.ch; typedLog += st.ch;
+      if (sent <= 12) {
+        await sleep(120);
+        const after = await poll(tab.id);
+        const redAfter = Math.max(0, ...after.stats.map((x) => (x && x.red) || 0));
+        trace.push(JSON.stringify(st.ch) + ' -> next lit ' + JSON.stringify(after.ch) + ', red ' + redAfter);
+      }
       // only wait for what's left of this key's time slot (reading the page already used some)
       await sleep(Math.max(0, baseDelay * (1 + (Math.random() * 2 - 1) * JITTER) - (Date.now() - t0)));
     }
@@ -595,6 +605,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       args: ['Auto Typer report\n' +
         'keys sent: ' + sent + ' (last: ' + JSON.stringify(lastCh) + ')\n' +
         'typed (last 40): ' + JSON.stringify(typedLog.slice(-40)) + '\n' +
+        'after each key: ' + (trace.join(' | ') || 'n/a') + '\n' +
         'speed: ' + (sent ? Math.round(sent / 5 / ((Date.now() - typingStart) / 60000)) : 0) + ' WPM overall, avg page read: ' + (pollN ? Math.round(pollMs / pollN) : 0) + ' ms\n' +
         'ended: ' + reason + '\n' +
         'page received: ' + n + ' keydowns (' + trusted + ' trusted)\n' +
