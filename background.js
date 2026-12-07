@@ -1,6 +1,6 @@
 // ---- Settings you can tweak ----
-const WPM = 60;                 // average speed (try 40-90; higher = more chance of mistakes)
-const STABLE_MS = 40;           // pause before the double-check read (lower = faster, riskier)
+const WPM = 40;                 // average speed (try 40-90; higher = more chance of mistakes)
+const STABLE_MS = 120;          // pause before the double-check read (lower = faster, riskier)
 const JITTER = 0.5;             // 0 = robotic, 0.5 = +/-50% random delay per key
 const START_DELAY_MS = 1000;    // wait after clicking before typing starts
 const FIRST_CONTACT_REPLAY_MS = 8000;  // games that draw letters as they spawn: on start, also type letters drawn this recently
@@ -124,6 +124,21 @@ function readState() {
         if (t === 'enter') wantEnter = true;
       }
     }
+    // Many keyboards draw the spacebar with no "space" text: find it as a wide, empty key
+    if (!spec.space) {
+      let bestSp = null;
+      for (const el of document.querySelectorAll('*')) {
+        if ((el.textContent || '').trim() !== '') continue;
+        const r = el.getBoundingClientRect();
+        if (r.width < 120 || r.height < 20 || r.height > 120 || r.width / r.height < 4) continue;
+        if (!vis(el)) continue;
+        if (!bestSp || r.width * r.height < bestSp.a) bestSp = { el, a: r.width * r.height };
+      }
+      if (bestSp) {
+        const k = kindsFor(bestSp.el);
+        if (k.has('blue')) { spec.space = k.strength || 0; wantSpace = true; }
+      }
+    }
     const specList = [['space', ' '], ['enter', '\n'], ['tab', '\t']].map(([k, c]) => [spec[k] || 0, c]).sort((a, b) => b[0] - a[0]);
     const specS = specList[0][0], specCh = specList[0][1];
     stats.special = Object.keys(spec).map((k) => k + ':' + Math.round(spec[k])).join(',');
@@ -137,6 +152,7 @@ function readState() {
     }
 
     stats.highlighted = hits.length;
+    stats.lit = hits.slice(0, 6).map((h) => text(h.el) + ':' + Math.round(h.strength));
 
     // Card rows (big square cards above the keyboard): the next char is on the first card not yet green.
     // A blank card is a space, so read the whole row, not only the cards that show a visible character.
@@ -749,9 +765,9 @@ chrome.action.onClicked.addListener(async (tab) => {
     } catch (_) {}
     const frames = lastStats.slice(0, 6).map((s) =>
       ' - ' + (s.error ? 'error: ' + s.error : s.url + ' | single-char elements: ' + s.singles +
-      ' | highlighted: ' + s.highlighted + (s.byRarity !== undefined ? ' (by style: ' + s.byRarity + ')' : '') + ' | red skipped: ' + s.red + (s.chars ? ' | lit labels: ' + JSON.stringify(s.chars) : '') + (s.special ? ' | lit special keys: ' + s.special : '') + (s.blanks !== undefined ? ' | blank cards: ' + s.blanks : '') + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
+      ' | highlighted: ' + s.highlighted + (s.byRarity !== undefined ? ' (by style: ' + s.byRarity + ')' : '') + ' | red skipped: ' + s.red + (s.chars ? ' | lit labels: ' + JSON.stringify(s.chars) : '') + (s.special ? ' | lit special keys: ' + s.special : '') + (s.lit ? ' | lit now: ' + JSON.stringify(s.lit) : '') + (s.blanks !== undefined ? ' | blank cards: ' + s.blanks : '') + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
     let extra = '';
-    if (sent === 0 || gameFrames.has(tab.id)) {
+    if (sent === 0 || gameFrames.has(tab.id) || /red error/.test(reason)) {
       try {
         const dumps = await injectEach(tab.id, dumpDom);
         const txt = dumps.map((d) => d.result).filter(Boolean).join('\n');
