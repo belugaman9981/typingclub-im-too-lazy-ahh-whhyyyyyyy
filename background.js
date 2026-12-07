@@ -184,9 +184,7 @@ function readState() {
     }
 
     // ---- EdClub "boxed" lessons: read the lesson text itself (spaces are blank boxes) ----
-    // Which box is next? Untyped boxes all share one look; typed ones differ. The next box is the first
-    // of the untyped run (or the one just before it, if the cursor box has its own look). The lit key on
-    // the keyboard decides between those two.
+    // The next character is the first box that is not yet green/pink (see below).
     let bx = null;
     try {
       const line = [...document.querySelectorAll('.boxed-line')].find((l) => parseFloat(getComputedStyle(l).opacity) > 0.5 && l.querySelector('.boxed-char'));
@@ -198,17 +196,15 @@ function readState() {
         };
         const sigs = boxes.map(sigOf);
         const chars = boxes.map((b) => { const t = (b.textContent || '').replace(/\u00a0/g, ' '); return t.trim() === '' ? ' ' : t.trim(); });
-        let st0 = sigs.length;
-        while (st0 > 0 && sigs[st0 - 1] === sigs[sigs.length - 1]) st0--;
-        const maxSb = hits.length ? Math.max(...hits.map((h) => h.strength)) : 0;
-        const lit = new Set();
-        if (maxSb >= 60) for (const h of hits) if (h.strength >= maxSb * 0.85) lit.add(text(h.el));
-        const litLower = new Set([...lit].map((c) => c.toLowerCase()));
-        const spaceLit = specS >= 60 && specCh === ' ' && (maxSb < 60 || specS > maxSb * 1.15);
-        const matches = (c) => c === ' ' ? (spaceLit || (litLower.size === 0 && wantSpace)) : (!spaceLit && (lit.has(c) || litLower.has(c.toLowerCase())));
-        const cands = st0 === 0 ? [0] : [st0, st0 - 1];
-        let cur = -1;
-        for (const i of cands) { if (i < chars.length && matches(chars[i])) { cur = i; break; } }
+        // typed boxes have a green (correct) or pink (wrong) background; untyped boxes are white.
+        // The cursor is only an underline, so the next character is the first box that is not typed.
+        const typedKind = (b) => {
+          const sp = b.parentElement;
+          return kind(getComputedStyle(sp || b).backgroundColor) || kind(getComputedStyle(b).backgroundColor);
+        };
+        const isTyped = (b) => { const k = typedKind(b); return k === 'green' || k === 'red'; };
+        let cur = boxes.findIndex((b) => !isTyped(b));
+        const st0 = cur < 0 ? boxes.length : cur;
         bx = { ch: cur >= 0 ? chars[cur] : null };
         const groups = {};
         boxes.forEach((b, i) => { (groups[sigs[i]] = groups[sigs[i]] || []).push(i + ':' + (chars[i] === ' ' ? '_' : chars[i])); });
