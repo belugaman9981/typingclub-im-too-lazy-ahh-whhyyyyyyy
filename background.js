@@ -1,5 +1,5 @@
 // ---- Settings you can tweak ----
-const WPM = 60;                 // average speed (try 40-90; higher = more chance of mistakes)
+const WPM = 80;                 // average speed (try 40-90; higher = more chance of mistakes)
 const STABLE_MS = 40;           // pause before the double-check read (lower = faster, riskier)
 const JITTER = 0.5;             // 0 = robotic, 0.5 = +/-50% random delay per key
 const START_DELAY_MS = 1000;    // wait after clicking before typing starts
@@ -586,7 +586,15 @@ chrome.action.onClicked.addListener(async (tab) => {
       sent++; lastCh = st.ch; typedLog += st.ch;
       // wait until the page shows the key was accepted (a card turns green) or an error appears
       if (st2.green > 0) greenSeen = true;
-      if ((st2.cards || 0) >= 3 || greenSeen) {
+      if (st.ch === ' ' || st.ch === '\n') {
+        // a space never turns anything green: just wait for the lit key to move off it
+        const ws = Date.now();
+        while (running.has(tab.id) && Date.now() - ws < 400) {
+          await sleep(25);
+          const ps = await poll(tab.id);
+          if (ps.ch !== st.ch) break;
+        }
+      } else if ((st2.cards || 0) >= 3 || greenSeen) {
         const waitStart = Date.now();
         const g0 = st2.green || 0;
         let p = null, redP = 0;
