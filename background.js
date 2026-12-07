@@ -109,10 +109,11 @@ function readState() {
       return best;
     };
 
-    let shift = false, wantSpace = false, wantEnter = false;
+    let shift = false, wantSpace = false, wantEnter = false, wantTab = false;
     for (const el of leaves) {
       const t = text(el).toLowerCase();
-      if ((t === 'shift' || t === 'space' || t === 'enter') && kindsFor(el).has('blue')) {
+      if ((t === 'shift' || t === 'space' || t === 'enter' || t === 'tab') && kindsFor(el).has('blue')) {
+        if (t === 'tab') wantTab = true;
         if (t === 'shift') shift = true;
         if (t === 'space') wantSpace = true;
         if (t === 'enter') wantEnter = true;
@@ -170,6 +171,7 @@ function readState() {
       }
     } else if (wantSpace) ch = ' ';
     else if (wantEnter) ch = '\n';
+    else if (wantTab) ch = '\t';
 
     return { ch, strength: stats.strength || 0, stats };
   } catch (e) {
@@ -324,6 +326,12 @@ function describe(ch) {
 const send = (target, method, params) => chrome.debugger.sendCommand(target, method, params);
 
 async function sendChar(target, ch) {
+  if (ch === '\t') {
+    const base = { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 };
+    await send(target, 'Input.dispatchKeyEvent', { ...base, type: 'rawKeyDown' });
+    await send(target, 'Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
+    return;
+  }
   if (ch === '\n') {
     const base = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
     await send(target, 'Input.dispatchKeyEvent', { ...base, type: 'keyDown', text: '\r' });
@@ -629,7 +637,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       sent++; lastCh = st.ch; typedLog += st.ch;
       // wait until the page shows the key was accepted (a card turns green) or an error appears
       if (st2.green > 0) greenSeen = true;
-      if (st.ch === ' ' || st.ch === '\n') {
+      if (st.ch === ' ' || st.ch === '\n' || st.ch === '\t') {
         // a space never turns anything green: just wait for the lit key to move off it
         const ws = Date.now();
         while (running.has(tab.id) && Date.now() - ws < 400) {
