@@ -6,6 +6,7 @@ const START_DELAY_MS = 1000;    // wait after clicking before typing starts
 const FIRST_CONTACT_REPLAY_MS = 8000;  // games that draw letters as they spawn: on start, also type letters drawn this recently
 const GAME_RETRY_MS = 2500;      // games: if no new letter is drawn for this long, type the last letter again (same letter twice in a row is never redrawn). 0 = off
 const GAME_MAX_RETRIES = 12;    // max retries in a row
+const PRESS_ENTER_WHEN_DONE = true; // press Enter when the page says "press Enter", or when everything is typed and there's nothing else to do
 const AUTO_CONTINUE = true;     // when there is nothing to type, click Continue / Next / Start-style buttons and keep going
 const IDLE_STOP_MS = 45000;     // (auto mode) stop after this long with nothing to type and no button to click
 const MAX_RUN_MINUTES = 30;     // (auto mode) hard stop so it can never run forever
@@ -276,6 +277,14 @@ function clickContinue() {
     return label;
   }
   return null;
+}
+
+// Runs in a frame: true if visible text asks the user to press Enter (but not to restart/retry).
+function wantsEnter() {
+  const txt = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ');
+  const m = txt.match(/press\s+(?:the\s+)?(?:enter|return)(?:\s+key)?(?:\s+to\s+([a-z ]{0,25}))?/i);
+  if (!m) return false;
+  return !/again|restart|retry|redo|replay|repeat/i.test(m[1] || '');
 }
 
 function installProbe() {
@@ -576,6 +585,23 @@ chrome.action.onClicked.addListener(async (tab) => {
       await sleep(1500);
       return true;
     };
+    let enterLog = 0, lastEnter = 0, blindEnters = 0;
+    // Press Enter if the page asks for it; if blindOk, also a few blind presses when all done.
+    const tryEnter = async (blindOk) => {
+      if (!PRESS_ENTER_WHEN_DONE || Date.now() - lastEnter < 2500) return false;
+      const res = await injectEach(tab.id, wantsEnter);
+      const asked = res.some((r) => r.result === true);
+      if (!asked && !(blindOk && blindEnters < 3)) return false;
+      lastEnter = Date.now();
+      if (!asked) blindEnters++;
+      await withReattach(target, tab.id, () => sendChar(target, '\n'));
+      enterLog++; typedLog += '\u23ce';
+      lastFound = Date.now();
+      lessonFrames.delete(tab.id); gameFrames.delete(tab.id);   // the screen may change
+      redBase = null; redStreak = 0;
+      await sleep(1200);
+      return true;
+    };
     try {
     while (running.has(tab.id)) {
       const t0 = Date.now();
@@ -589,13 +615,14 @@ chrome.action.onClicked.addListener(async (tab) => {
         for (const e of gameLetters) {
           if (!running.has(tab.id)) break;
           await withReattach(target, tab.id, () => sendChar(target, e.s));
-          sent++; lastCh = e.s; typedLog += e.s; lastFound = Date.now(); lastGameCh = e.s; lastGameTypeAt = Date.now(); retries = 0;
+          sent++; lastCh = e.s; typedLog += e.s; lastFound = Date.now(); blindEnters = 0; lastGameCh = e.s; lastGameTypeAt = Date.now(); retries = 0;
           await sleep(baseDelay * (1 + (Math.random() * 2 - 1) * JITTER));
         }
         continue;
       }
       if (gameFrames.has(tab.id)) {            // game frame found: wait for the next letter
         if (await tryContinue()) continue;
+        if (await tryEnter(false)) continue;
         const gg = gameFrames.get(tab.id);
         if (GAME_RETRY_MS > 0 && gg && !gg.paired && lastGameCh && retries < GAME_MAX_RETRIES &&
             Date.now() - lastGameTypeAt > GAME_RETRY_MS) {
@@ -622,7 +649,9 @@ chrome.action.onClicked.addListener(async (tab) => {
       }
       redStreak = 0;
       if (!st.ch) {
-        if (Date.now() - lastFound > 1500 && await tryContinue()) continue;
+        const idleFor = Date.now() - lastFound;
+        if (idleFor > 1500 && await tryContinue()) continue;
+        if (idleFor > 1500 && await tryEnter((st.cards || 0) >= 3 || idleFor > 4000)) continue;
         const idleLimit = AUTO_CONTINUE ? IDLE_STOP_MS : GIVE_UP_AFTER_MS;
         if (Date.now() - lastFound > idleLimit) { reason = 'nothing to type for ' + idleLimit / 1000 + 's (and no Continue/Next button found)'; break; }
         await sleep(250);
@@ -634,7 +663,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       // skip if the key changed or its brightness is still changing (mid-fade)
       if (st2.ch !== st.ch || Math.abs(st2.strength - st.strength) > 0.04 * Math.max(st.strength, 1)) continue;
       await withReattach(target, tab.id, () => sendChar(target, st.ch));
-      sent++; lastCh = st.ch; typedLog += st.ch;
+      sent++; lastCh = st.ch; typedLog += st.ch; blindEnters = 0;
       // wait until the page shows the key was accepted (a card turns green) or an error appears
       if (st2.green > 0) greenSeen = true;
       if (st.ch === ' ' || st.ch === '\n' || st.ch === '\t') {
@@ -701,6 +730,7 @@ chrome.action.onClicked.addListener(async (tab) => {
         'keys sent: ' + sent + ' (last: ' + JSON.stringify(lastCh) + ')\n' +
         'typed (last 40): ' + JSON.stringify(typedLog.slice(-40)) + '\n' +
         'buttons clicked: ' + JSON.stringify(clickedLog) + '\n' +
+        'enter presses: ' + enterLog + '\n' +
         'after each key: ' + (trace.join(' | ') || 'n/a') + '\n' +
         'speed: ' + (sent ? Math.round(sent / 5 / ((Date.now() - typingStart) / 60000)) : 0) + ' WPM overall, avg page read: ' + (pollN ? Math.round(pollMs / pollN) : 0) + ' ms\n' +
         'ended: ' + reason + '\n' +
