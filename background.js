@@ -111,15 +111,22 @@ function readState() {
     };
 
     let shift = false, wantSpace = false, wantEnter = false, wantTab = false;
+    const spec = {};   // lit special keys -> how strongly lit
     for (const el of leaves) {
       const t = text(el).toLowerCase();
-      if ((t === 'shift' || t === 'space' || t === 'enter' || t === 'tab') && kindsFor(el).has('blue')) {
+      if (t === 'shift' || t === 'space' || t === 'enter' || t === 'tab') {
+        const k = kindsFor(el);
+        if (!k.has('blue')) continue;
+        spec[t] = Math.max(spec[t] || 0, k.strength || 0);
         if (t === 'tab') wantTab = true;
         if (t === 'shift') shift = true;
         if (t === 'space') wantSpace = true;
         if (t === 'enter') wantEnter = true;
       }
     }
+    const specList = [['space', ' '], ['enter', '\n'], ['tab', '\t']].map(([k, c]) => [spec[k] || 0, c]).sort((a, b) => b[0] - a[0]);
+    const specS = specList[0][0], specCh = specList[0][1];
+    stats.special = Object.keys(spec).map((k) => k + ':' + Math.round(spec[k])).join(',');
 
     let hits = [];
     for (const el of singles) {
@@ -170,6 +177,9 @@ function readState() {
           if (shift && /[a-z]/.test(ch)) ch = ch.toUpperCase();
         }
       }
+      // a special key (space/enter/tab) lit more strongly than the best letter wins; about equal = unsure
+      if (specS >= 60 && (maxS < 60 || specS > maxS * 1.15)) { ch = specCh; stats.strength = Math.round(specS); }
+      else if (specS >= 60 && specS >= maxS * 0.85) ch = null;
     } else if (wantSpace) ch = ' ';
     else if (wantEnter) ch = '\n';
     else if (wantTab) ch = '\t';
@@ -669,11 +679,16 @@ chrome.action.onClicked.addListener(async (tab) => {
       if (st.ch === ' ' || st.ch === '\n' || st.ch === '\t') {
         // a space never turns anything green: just wait for the lit key to move off it
         const ws = Date.now();
+        let lastPs = null;
         while (running.has(tab.id) && Date.now() - ws < 400) {
           await sleep(25);
           const ps = await poll(tab.id);
+          lastPs = ps;
           if (ps.ch !== st.ch) break;
         }
+        trace.push(JSON.stringify(st.ch) + ' -> next lit ' + JSON.stringify(lastPs ? lastPs.ch : '?') +
+          ', red ' + (lastPs ? Math.max(0, ...lastPs.stats.map((x) => (x && x.red) || 0)) : '?'));
+        if (trace.length > 14) trace.shift();
       } else if ((st2.cards || 0) >= 3 || greenSeen) {
         const waitStart = Date.now();
         const g0 = st2.green || 0;
@@ -685,7 +700,8 @@ chrome.action.onClicked.addListener(async (tab) => {
           if ((p.green || 0) > g0 || redP > redBase) break;
         }
         if (p && p.green > 0) greenSeen = true;
-        if (sent <= 12) trace.push(JSON.stringify(st.ch) + ' -> green ' + g0 + '>' + (p ? p.green : '?') + ', red ' + redP);
+        trace.push(JSON.stringify(st.ch) + ' -> green ' + g0 + '>' + (p ? p.green : '?') + ', red ' + redP);
+        if (trace.length > 14) trace.shift();
       }
       // only wait for what's left of this key's time slot (reading the page already used some)
       await sleep(Math.max(0, baseDelay * (1 + (Math.random() * 2 - 1) * JITTER) - (Date.now() - t0)));
@@ -705,7 +721,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     } catch (_) {}
     const frames = lastStats.slice(0, 6).map((s) =>
       ' - ' + (s.error ? 'error: ' + s.error : s.url + ' | single-char elements: ' + s.singles +
-      ' | highlighted: ' + s.highlighted + (s.byRarity !== undefined ? ' (by style: ' + s.byRarity + ')' : '') + ' | red skipped: ' + s.red + (s.chars ? ' | lit labels: ' + JSON.stringify(s.chars) : '') + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
+      ' | highlighted: ' + s.highlighted + (s.byRarity !== undefined ? ' (by style: ' + s.byRarity + ')' : '') + ' | red skipped: ' + s.red + (s.chars ? ' | lit labels: ' + JSON.stringify(s.chars) : '') + (s.special ? ' | lit special keys: ' + s.special : '') + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
     let extra = '';
     if (sent === 0 || gameFrames.has(tab.id)) {
       try {
