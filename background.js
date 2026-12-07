@@ -23,7 +23,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function readState() {
   const stats = {
     url: location.href.slice(0, 70),
-    singles: 0, highlighted: 0, red: 0,
+    singles: 0, highlighted: 0, red: 0, green: 0, cards: 0,
     canvases: document.querySelectorAll('canvas').length,
     iframes: document.querySelectorAll('iframe').length,
   };
@@ -56,8 +56,10 @@ function readState() {
       const p = parse(c);
       if (!p || p.a < 0.3) return null;
       const { h, s, l } = hsl(p);
-      if (s < 0.3 || l < 0.25 || l > 0.92) return null;
+      const isGreen = h >= 85 && h <= 170;
+      if (s < 0.3 || l < 0.25 || l > (isGreen ? 0.97 : 0.92)) return null;
       if (h >= 185 && h <= 265) return 'blue';
+      if (isGreen) return 'green';
       if (h <= 20 || h >= 335) return 'red';
       return null;
     };
@@ -117,14 +119,34 @@ function readState() {
     let hits = [];
     for (const el of singles) {
       const k = kindsFor(el);
+      if (k.has('green')) stats.green++;
       if (k.has('red')) { stats.red++; continue; }
       if (k.has('blue')) hits.push({ el, box: capOf(el), strength: k.strength || 0 });
     }
 
     stats.highlighted = hits.length;
 
+    // Card rows (big square cards above the keyboard): the next char is on the first card not yet green
+    const cards = singles
+      .filter((el) => { const r = capOf(el).getBoundingClientRect(); return r.width >= 55 && r.height >= 55; })
+      .sort((a, b) => {
+        const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+        return Math.round(ra.top / 40) - Math.round(rb.top / 40) || ra.left - rb.left;
+      });
+    stats.cards = cards.length;
+
     let ch = null;
-    if (hits.length) {
+    if (cards.length >= 3) {
+      const next = cards.find((el) => !kindsFor(el).has('green'));
+      if (next && !kindsFor(next).has('red')) {      // a red card = a mistake is pending: don't type blindly
+        let c = text(next);
+        const tx = getComputedStyle(next).textTransform;
+        if (tx === 'uppercase') c = c.toUpperCase(); else if (tx === 'lowercase') c = c.toLowerCase();
+        ch = c;
+        stats.strength = 100;
+        stats.chars = c;
+      }
+    } else if (hits.length) {
       const maxS = Math.max(...hits.map((h) => h.strength));
       stats.strength = Math.round(maxS);
       if (maxS >= 60) {                       // ignore keys that are only faintly lit (mid-fade)
@@ -463,7 +485,11 @@ async function poll(tabId) {
     lessonFrames.delete(tabId);      // lesson frame changed: search all frames next time
   }
   const hit = res.find((r) => r.result && r.result.ch);
-  return { ch: hit ? hit.result.ch : null, strength: hit ? hit.result.strength : 0, stats };
+  return {
+    ch: hit ? hit.result.ch : null, strength: hit ? hit.result.strength : 0, stats,
+    green: Math.max(0, ...stats.map((x) => (x && x.green) || 0)),
+    cards: Math.max(0, ...stats.map((x) => (x && x.cards) || 0)),
+  };
 }
 
 // ===== main =====
@@ -503,6 +529,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     let lastHud = 0;
     let lastGameCh = '', lastGameTypeAt = 0, retries = 0;
     const trace = [];   // what the page showed right after each of the first keys
+    let greenSeen = false;
     try {
     while (running.has(tab.id)) {
       const t0 = Date.now();
@@ -557,11 +584,20 @@ chrome.action.onClicked.addListener(async (tab) => {
       if (st2.ch !== st.ch || Math.abs(st2.strength - st.strength) > 0.04 * Math.max(st.strength, 1)) continue;
       await withReattach(target, tab.id, () => sendChar(target, st.ch));
       sent++; lastCh = st.ch; typedLog += st.ch;
-      if (sent <= 12) {
-        await sleep(120);
-        const after = await poll(tab.id);
-        const redAfter = Math.max(0, ...after.stats.map((x) => (x && x.red) || 0));
-        trace.push(JSON.stringify(st.ch) + ' -> next lit ' + JSON.stringify(after.ch) + ', red ' + redAfter);
+      // wait until the page shows the key was accepted (a card turns green) or an error appears
+      if (st2.green > 0) greenSeen = true;
+      if ((st2.cards || 0) >= 3 || greenSeen) {
+        const waitStart = Date.now();
+        const g0 = st2.green || 0;
+        let p = null, redP = 0;
+        while (running.has(tab.id) && Date.now() - waitStart < 700) {
+          await sleep(25);
+          p = await poll(tab.id);
+          redP = Math.max(0, ...p.stats.map((x) => (x && x.red) || 0));
+          if ((p.green || 0) > g0 || redP > redBase) break;
+        }
+        if (p && p.green > 0) greenSeen = true;
+        if (sent <= 12) trace.push(JSON.stringify(st.ch) + ' -> green ' + g0 + '>' + (p ? p.green : '?') + ', red ' + redP);
       }
       // only wait for what's left of this key's time slot (reading the page already used some)
       await sleep(Math.max(0, baseDelay * (1 + (Math.random() * 2 - 1) * JITTER) - (Date.now() - t0)));
