@@ -496,6 +496,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     const typingStart = Date.now();
     let lastFound = Date.now();
     let redStreak = 0;
+    let redBase = null;   // red marks already on screen when we start (old mistakes) don't count
     let lastHud = 0;
     let lastGameCh = '', lastGameTypeAt = 0, retries = 0;
     try {
@@ -533,8 +534,9 @@ chrome.action.onClicked.addListener(async (tab) => {
       const st = await poll(tab.id);
       lastStats = st.stats;
       const redNow = Math.max(0, ...st.stats.map((x) => (x && x.red) || 0));
-      if (redNow > 0) {
-        if (++redStreak > 6) { reason = 'red error keys on screen - stopped to protect the lesson'; break; }
+      if (redBase === null || redNow < redBase) redBase = redNow;
+      if (redNow > redBase) {
+        if (++redStreak > 6) { reason = 'NEW red error marks appeared - stopped to protect the lesson'; break; }
         await sleep(250);
         continue;
       }
