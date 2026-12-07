@@ -210,6 +210,9 @@ function readState() {
         let cur = -1;
         for (const i of cands) { if (i < chars.length && matches(chars[i])) { cur = i; break; } }
         bx = { ch: cur >= 0 ? chars[cur] : null };
+        const groups = {};
+        boxes.forEach((b, i) => { (groups[sigs[i]] = groups[sigs[i]] || []).push(i + ':' + (chars[i] === ' ' ? '_' : chars[i])); });
+        stats.boxDump = Object.keys(groups).map((k) => '{' + k + '} -> ' + groups[k].join(',')).join('\n      ');
         stats.box = chars.map((c, i) => (i === cur ? '[' + (c === ' ' ? '_' : c) + ']' : c === ' ' ? '_' : c)).join('').slice(0, 40) + ' untypedFrom=' + st0 + '/' + chars.length;
       }
     } catch (e) { stats.boxErr = String(e).slice(0, 80); }
@@ -800,7 +803,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     } catch (_) {}
     const frames = lastStats.slice(0, 6).map((s) =>
       ' - ' + (s.error ? 'error: ' + s.error : s.url + ' | single-char elements: ' + s.singles +
-      ' | highlighted: ' + s.highlighted + (s.byRarity !== undefined ? ' (by style: ' + s.byRarity + ')' : '') + ' | red skipped: ' + s.red + (s.chars ? ' | lit labels: ' + JSON.stringify(s.chars) : '') + (s.special ? ' | lit special keys: ' + s.special : '') + (s.lit ? ' | lit now: ' + JSON.stringify(s.lit) : '') + (s.box ? ' | lesson: ' + s.box : '') + (s.boxErr ? ' | box error: ' + s.boxErr : '') + (s.blanks !== undefined ? ' | blank cards: ' + s.blanks : '') + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
+      ' | highlighted: ' + s.highlighted + (s.byRarity !== undefined ? ' (by style: ' + s.byRarity + ')' : '') + ' | red skipped: ' + s.red + (s.chars ? ' | lit labels: ' + JSON.stringify(s.chars) : '') + (s.special ? ' | lit special keys: ' + s.special : '') + (s.lit ? ' | lit now: ' + JSON.stringify(s.lit) : '') + (s.box ? ' | lesson: ' + s.box : '') + (s.boxErr ? ' | box error: ' + s.boxErr : '') + (s.boxDump ? '\n    box styles:\n      ' + s.boxDump : '') + (s.blanks !== undefined ? ' | blank cards: ' + s.blanks : '') + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
     let extra = '';
     if (sent === 0 || gameFrames.has(tab.id) || /red error/.test(reason)) {
       try {
