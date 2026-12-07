@@ -138,7 +138,8 @@ function readState() {
 
     stats.highlighted = hits.length;
 
-    // Card rows (big square cards above the keyboard): the next char is on the first card not yet green
+    // Card rows (big square cards above the keyboard): the next char is on the first card not yet green.
+    // A blank card is a space, so read the whole row, not only the cards that show a visible character.
     const cards = singles
       .filter((el) => { const r = capOf(el).getBoundingClientRect(); return r.width >= 55 && r.height >= 55; })
       .sort((a, b) => {
@@ -147,16 +148,43 @@ function readState() {
       });
     stats.cards = cards.length;
 
+    let rowCards = null;
+    if (cards.length >= 3) {
+      const cap0 = capOf(cards[0]);
+      const w0 = cap0.getBoundingClientRect().width;
+      const row = cap0.parentElement;
+      if (row) {
+        const kids = [...row.children].filter((k) => {
+          const r = k.getBoundingClientRect();
+          return r.width >= 55 && r.height >= 55 && Math.abs(r.width - w0) < w0 * 0.25;
+        });
+        if (kids.length >= cards.length) rowCards = kids;
+      }
+    }
+    if (rowCards) {
+      stats.green = rowCards.filter((c) => kindsFor(c).has('green')).length;
+      stats.red = Math.max(stats.red, rowCards.filter((c) => kindsFor(c).has('red')).length);
+      stats.blanks = rowCards.filter((c) => (c.textContent || '').trim() === '').length;
+    }
+
     let ch = null;
     if (cards.length >= 3) {
-      const next = cards.find((el) => !kindsFor(el).has('green'));
+      const list = rowCards || cards;
+      const next = list.find((el) => !kindsFor(el).has('green'));
       if (next && !kindsFor(next).has('red')) {      // a red card = a mistake is pending: don't type blindly
-        let c = text(next);
-        const tx = getComputedStyle(next).textTransform;
-        if (tx === 'uppercase') c = c.toUpperCase(); else if (tx === 'lowercase') c = c.toLowerCase();
-        ch = c;
-        stats.strength = 100;
-        stats.chars = c;
+        let c = (next.textContent || '').trim();
+        if (rowCards) {
+          if (c === '') c = ' ';                                   // blank card = space
+          else if (/^(space|\u2423|\u23b5|\u2420)$/i.test(c)) c = ' ';
+          else if (c.length !== 1) c = null;
+        }
+        if (c != null) {
+          const tx = getComputedStyle(next).textTransform;
+          if (tx === 'uppercase') c = c.toUpperCase(); else if (tx === 'lowercase') c = c.toLowerCase();
+          ch = c;
+          stats.strength = 100;
+          stats.chars = c === ' ' ? '(space)' : c;
+        }
       }
     } else if (hits.length) {
       const maxS = Math.max(...hits.map((h) => h.strength));
@@ -676,7 +704,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       sent++; lastCh = st.ch; typedLog += st.ch; blindEnters = 0;
       // wait until the page shows the key was accepted (a card turns green) or an error appears
       if (st2.green > 0) greenSeen = true;
-      if (st.ch === ' ' || st.ch === '\n' || st.ch === '\t') {
+      if ((st.ch === ' ' || st.ch === '\n' || st.ch === '\t') && (st2.cards || 0) < 3) {
         // a space never turns anything green: just wait for the lit key to move off it
         const ws = Date.now();
         let lastPs = null;
@@ -721,7 +749,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     } catch (_) {}
     const frames = lastStats.slice(0, 6).map((s) =>
       ' - ' + (s.error ? 'error: ' + s.error : s.url + ' | single-char elements: ' + s.singles +
-      ' | highlighted: ' + s.highlighted + (s.byRarity !== undefined ? ' (by style: ' + s.byRarity + ')' : '') + ' | red skipped: ' + s.red + (s.chars ? ' | lit labels: ' + JSON.stringify(s.chars) : '') + (s.special ? ' | lit special keys: ' + s.special : '') + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
+      ' | highlighted: ' + s.highlighted + (s.byRarity !== undefined ? ' (by style: ' + s.byRarity + ')' : '') + ' | red skipped: ' + s.red + (s.chars ? ' | lit labels: ' + JSON.stringify(s.chars) : '') + (s.special ? ' | lit special keys: ' + s.special : '') + (s.blanks !== undefined ? ' | blank cards: ' + s.blanks : '') + ' | canvas: ' + s.canvases + ' | iframes: ' + s.iframes)).join('\n');
     let extra = '';
     if (sent === 0 || gameFrames.has(tab.id)) {
       try {
