@@ -1,11 +1,14 @@
 // ---- Settings you can tweak ----
-const WPM = 80;                 // average speed (try 40-90; higher = more chance of mistakes)
+const WPM = 60;                 // average speed (try 40-90; higher = more chance of mistakes)
 const STABLE_MS = 40;           // pause before the double-check read (lower = faster, riskier)
 const JITTER = 0.5;             // 0 = robotic, 0.5 = +/-50% random delay per key
 const START_DELAY_MS = 1000;    // wait after clicking before typing starts
 const FIRST_CONTACT_REPLAY_MS = 8000;  // games that draw letters as they spawn: on start, also type letters drawn this recently
 const GAME_RETRY_MS = 2500;      // games: if no new letter is drawn for this long, type the last letter again (same letter twice in a row is never redrawn). 0 = off
 const GAME_MAX_RETRIES = 12;    // max retries in a row
+const AUTO_CONTINUE = true;     // when there is nothing to type, click Continue / Next / Start-style buttons and keep going
+const IDLE_STOP_MS = 45000;     // (auto mode) stop after this long with nothing to type and no button to click
+const MAX_RUN_MINUTES = 30;     // (auto mode) hard stop so it can never run forever
 const GIVE_UP_AFTER_MS = 8000;  // stop if no highlighted key is seen for this long
 // --------------------------------
 
@@ -252,6 +255,25 @@ function showHud(msg) {
   d.textContent = msg;
   document.documentElement.appendChild(d);
   setTimeout(() => d.remove(), 6000);
+}
+
+// Runs in a frame: clicks a visible "continue"-style button, returns its label (or null).
+function clickContinue() {
+  const OK = /^(continue|next|next lesson|next step|next activity|start|start lesson|begin|play|play game|let'?s go|go|ok|okay|done|finish|got it|i'?m ready|ready)\W*$/i;
+  const nodes = [...document.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]')];
+  for (const el of nodes) {
+    const r = el.getBoundingClientRect();
+    if (r.width < 20 || r.height < 16 || r.bottom < 0 || r.top > innerHeight) continue;
+    const cs = getComputedStyle(el);
+    if (cs.visibility === 'hidden' || cs.display === 'none' || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+    const label = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();
+    if (!label || label.length > 24 || !OK.test(label)) continue;
+    const top = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    if (top && !el.contains(top) && !top.contains(el)) continue;   // covered by something else
+    el.click();
+    return label;
+  }
+  return null;
 }
 
 function installProbe() {
@@ -530,9 +552,26 @@ chrome.action.onClicked.addListener(async (tab) => {
     let lastGameCh = '', lastGameTypeAt = 0, retries = 0;
     const trace = [];   // what the page showed right after each of the first keys
     let greenSeen = false;
+    const clickedLog = [];
+    let lastClick = 0;
+    // Click a Continue/Next/Start-style button if one is on screen. Returns true if one was clicked.
+    const tryContinue = async () => {
+      if (!AUTO_CONTINUE || Date.now() - lastClick < 2500) return false;
+      lastClick = Date.now();
+      const res = await injectEach(tab.id, clickContinue);
+      const label = res.map((r) => r.result).filter(Boolean)[0];
+      if (!label) return false;
+      clickedLog.push(label);
+      lastFound = Date.now();
+      lessonFrames.delete(tab.id); gameFrames.delete(tab.id);   // the screen is about to change
+      redBase = null; redStreak = 0;
+      await sleep(1500);
+      return true;
+    };
     try {
     while (running.has(tab.id)) {
       const t0 = Date.now();
+      if (AUTO_CONTINUE && Date.now() - typingStart > MAX_RUN_MINUTES * 60000) { reason = 'time limit (' + MAX_RUN_MINUTES + ' min)'; break; }
 
       if (Date.now() - lastHud > 2000) { lastHud = Date.now(); await hud(tab.id, typedLog, sent); }
 
@@ -548,6 +587,7 @@ chrome.action.onClicked.addListener(async (tab) => {
         continue;
       }
       if (gameFrames.has(tab.id)) {            // game frame found: wait for the next letter
+        if (await tryContinue()) continue;
         const gg = gameFrames.get(tab.id);
         if (GAME_RETRY_MS > 0 && gg && !gg.paired && lastGameCh && retries < GAME_MAX_RETRIES &&
             Date.now() - lastGameTypeAt > GAME_RETRY_MS) {
@@ -557,7 +597,8 @@ chrome.action.onClicked.addListener(async (tab) => {
           lastGameTypeAt = Date.now(); lastFound = Date.now(); retries++;
           continue;
         }
-        if (Date.now() - lastFound > 30000) { reason = 'no new letters from the game for 30s'; break; }
+        const gameIdle = AUTO_CONTINUE ? IDLE_STOP_MS : 30000;
+        if (Date.now() - lastFound > gameIdle) { reason = 'no new letters from the game for ' + gameIdle / 1000 + 's'; break; }
         await sleep(30);
         continue;
       }
@@ -573,7 +614,9 @@ chrome.action.onClicked.addListener(async (tab) => {
       }
       redStreak = 0;
       if (!st.ch) {
-        if (Date.now() - lastFound > GIVE_UP_AFTER_MS) { reason = 'no highlighted key found for ' + GIVE_UP_AFTER_MS / 1000 + 's'; break; }
+        if (Date.now() - lastFound > 1500 && await tryContinue()) continue;
+        const idleLimit = AUTO_CONTINUE ? IDLE_STOP_MS : GIVE_UP_AFTER_MS;
+        if (Date.now() - lastFound > idleLimit) { reason = 'nothing to type for ' + idleLimit / 1000 + 's (and no Continue/Next button found)'; break; }
         await sleep(250);
         continue;
       }
@@ -649,6 +692,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       args: ['Auto Typer report\n' +
         'keys sent: ' + sent + ' (last: ' + JSON.stringify(lastCh) + ')\n' +
         'typed (last 40): ' + JSON.stringify(typedLog.slice(-40)) + '\n' +
+        'buttons clicked: ' + JSON.stringify(clickedLog) + '\n' +
         'after each key: ' + (trace.join(' | ') || 'n/a') + '\n' +
         'speed: ' + (sent ? Math.round(sent / 5 / ((Date.now() - typingStart) / 60000)) : 0) + ' WPM overall, avg page read: ' + (pollN ? Math.round(pollMs / pollN) : 0) + ' ms\n' +
         'ended: ' + reason + '\n' +
