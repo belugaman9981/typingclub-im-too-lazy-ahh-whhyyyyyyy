@@ -1,5 +1,5 @@
 // ---- Settings you can tweak ----
-const WPM = 40;                 // average speed (try 40-90; higher = more chance of mistakes)
+const WPM = 60;                 // average speed (try 40-90; higher = more chance of mistakes)
 const STABLE_MS = 120;          // pause before the double-check read (lower = faster, riskier)
 const JITTER = 0.5;             // 0 = robotic, 0.5 = +/-50% random delay per key
 const START_DELAY_MS = 1000;    // wait after clicking before typing starts
