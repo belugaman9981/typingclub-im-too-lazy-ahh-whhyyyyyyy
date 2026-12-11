@@ -1,4 +1,4 @@
-// Runs inside the game page (before the game starts). Records the text the game
+// Runs inside the game page (before the game starts). Records the text the game.
 // draws on canvases so the extension can read letters that are otherwise just pixels.
 (() => {
   if (window.__atHooked) return;
