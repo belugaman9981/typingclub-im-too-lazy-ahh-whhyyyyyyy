@@ -8,6 +8,7 @@ const START_DELAY_MS = 1000;    // wait after clicking before typing starts
 const FIRST_CONTACT_REPLAY_MS = 8000;  // games that draw letters as they spawn: on start, also type letters drawn this recently
 const GAME_RETRY_MS = 2500;      // games: if no new letter is drawn for this long, type the last letter again (same letter twice in a row is never redrawn). 0 = off
 const GAME_MAX_RETRIES = 12;    // max retries in a row
+const ALLOW_BLIND_ENTER = false;  // true = also press Enter blindly when stuck (this is what caused random Enters)
 const PRESS_ENTER_WHEN_DONE = true; // press Enter when the page says "press Enter", or when everything is typed and there's nothing else to do
 const AUTO_CONTINUE = true;     // when there is nothing to type, click Continue / Next / Start-style buttons and keep going
 const IDLE_STOP_MS = 45000;     // (auto mode) stop after this long with nothing to type and no button to click
@@ -716,6 +717,11 @@ chrome.action.onClicked.addListener(async (tab) => {
       await sleep(1500);
       return true;
     };
+    // true while the lesson line still has untyped characters -> never press Enter then
+    const lessonUnfinished = (stats) => (stats || []).some((s) => {
+      const m = s && s.box && String(s.box).match(/untypedFrom=(\d+)\/(\d+)/);
+      return m && +m[1] < +m[2];
+    });
     let enterLog = 0, lastEnter = 0, blindEnters = 0;
     // Press Enter if the page asks for it; if blindOk, also a few blind presses when all done.
     const tryEnter = async (blindOk) => {
@@ -753,7 +759,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       }
       if (gameFrames.has(tab.id)) {            // game frame found: wait for the next letter
         if (await tryContinue()) continue;
-        if (await tryEnter(false)) continue;
+        if (Date.now() - lastFound > 1500 && await tryEnter(false)) continue;
         const gg = gameFrames.get(tab.id);
         if (GAME_RETRY_MS > 0 && gg && !gg.paired && lastGameCh && retries < GAME_MAX_RETRIES &&
             Date.now() - lastGameTypeAt > GAME_RETRY_MS) {
@@ -781,7 +787,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       if (!st.ch) {
         const idleFor = Date.now() - lastFound;
         if (idleFor > 1500 && await tryContinue()) continue;
-        if (idleFor > 1500 && await tryEnter((st.cards || 0) >= 3 || idleFor > 4000)) continue;
+        if (idleFor > 1500 && !lessonUnfinished(st.stats) && await tryEnter(ALLOW_BLIND_ENTER && ((st.cards || 0) >= 3 || idleFor > 4000))) continue;
         const idleLimit = AUTO_CONTINUE ? IDLE_STOP_MS : GIVE_UP_AFTER_MS;
         if (Date.now() - lastFound > idleLimit) { reason = 'nothing to type for ' + idleLimit / 1000 + 's (and no Continue/Next button found)'; break; }
         await sleep(250);
