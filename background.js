@@ -459,6 +459,7 @@ async function sendChar(target, ch) {
   const { shift, vk, code } = describe(ch);
   const base = { key: ch, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers: shift ? 8 : 0 };
   await send(target, 'Input.dispatchKeyEvent', { ...base, type: 'keyDown', text: ch, unmodifiedText: ch });
+  await sleep(ch === ' ' ? 40 + Math.random() * 30 : 15);   // hold the key briefly (spacebar longer)
   await send(target, 'Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
 }
 
@@ -711,6 +712,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       lastFound = Date.now();
       lessonFrames.delete(tab.id); gameFrames.delete(tab.id);   // the screen is about to change
       redBase = null; redStreak = 0;
+      try { await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); } }); } catch (_) {}
       await sleep(1500);
       return true;
     };
