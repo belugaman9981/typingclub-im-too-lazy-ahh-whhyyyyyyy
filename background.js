@@ -1,10 +1,10 @@
 // ---- Settings you can tweak ----
-const WPM = 60;                 // average speed (try 40-90; higher = more chance of mistakes)
-const STABLE_MS = 120;          // pause before the double-check read (lower = faster, riskier)
-const JITTER = 0.5;             // 0 = robotic, 0.5 = +/-50% random delay per key
-const MISTAKE_EVERY_WORDS = 25; // make one nearby-key typo roughly this often
+const WPM = 130;                // average speed (higher = faster; the page read caps what is achievable)
+const STABLE_MS = 60;           // pause before the double-check read (lower = faster, riskier)
+const JITTER = 0.25;            // 0 = robotic, 0.5 = +/-50% random delay per key
+const MISTAKE_EVERY_WORDS = 0;  // 0 = never type a wrong key on purpose
 const MISTAKE_WORD_SPREAD = 5;  // randomize the interval by +/- this many words
-const START_DELAY_MS = 1000;    // wait after clicking before typing starts
+const START_DELAY_MS = 400;     // wait after clicking before typing starts
 const FIRST_CONTACT_REPLAY_MS = 8000;  // games that draw letters as they spawn: on start, also type letters drawn this recently
 const GAME_RETRY_MS = 2500;      // games: if no new letter is drawn for this long, type the last letter again (same letter twice in a row is never redrawn). 0 = off
 const GAME_MAX_RETRIES = 12;    // max retries in a row
@@ -131,6 +131,8 @@ function readState() {
     if (!spec.space) {
       let bestSp = null;
       for (const el of document.querySelectorAll('*')) {
+        // never mistake a text input / editable area for the spacebar
+        if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable) continue;
         if ((el.textContent || '').trim() !== '') continue;
         const r = el.getBoundingClientRect();
         if (r.width < 120 || r.height < 20 || r.height > 120 || r.width / r.height < 4) continue;
@@ -258,10 +260,11 @@ function readState() {
           if (shift && /[a-z]/.test(ch)) ch = ch.toUpperCase();
         }
       }
-      // a special key (space/enter/tab) lit more strongly than the best letter wins; about equal = unsure
-      if (specS >= 60 && (maxS < 60 || specS > maxS * 1.15)) { ch = specCh; stats.strength = Math.round(specS); }
+      // a special key (space/enter/tab) must be clearly the lit one to beat a letter;
+      // a near-tie means "not sure", so type nothing and look again
+      if (specS >= 60 && (maxS < 60 || specS > maxS * 1.6)) { ch = specCh; stats.strength = Math.round(specS); }
       else if (specS >= 60 && specS >= maxS * 0.85) ch = null;
-    } else if (wantSpace) ch = ' ';
+    } else if (wantSpace && (spec.space || 0) >= 60) ch = ' ';
     else if (wantEnter) ch = '\n';
     else if (wantTab) ch = '\t';
 
@@ -460,7 +463,7 @@ async function sendChar(target, ch) {
   const { shift, vk, code } = describe(ch);
   const base = { key: ch, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers: shift ? 8 : 0 };
   await send(target, 'Input.dispatchKeyEvent', { ...base, type: 'keyDown', text: ch, unmodifiedText: ch });
-  await sleep(ch === ' ' ? 40 + Math.random() * 30 : 15);   // hold the key briefly (spacebar longer)
+  await sleep(12);   // brief hold; the character is inserted on keyDown, so this stays short for speed
   await send(target, 'Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
 }
 
@@ -680,6 +683,12 @@ chrome.action.onClicked.addListener(async (tab) => {
     let nextMistakeWord = nextMistakeWordTarget(0);
     const mistakes = [];
     const typeExpectedChar = async (expected) => {
+      // After a space is typed the lit spacebar often stays lit for a moment while the page
+      // re-renders. Re-reading during that window used to fire the spacebar a second time,
+      // which is where most of the space-key errors came from. Skip that duplicate.
+      if ((expected === ' ' || expected === '\t') && expected === lastCh && Date.now() - lastTypeAt < 260) {
+        return expected;
+      }
       let actual = expected;
       if (MISTAKE_EVERY_WORDS > 0 && wordsTyped >= nextMistakeWord && /[a-z]/i.test(expected)) {
         actual = makeSubtleMistake(expected);
@@ -691,12 +700,14 @@ chrome.action.onClicked.addListener(async (tab) => {
       }
       await withReattach(target, tab.id, () => sendChar(target, actual));
       sent++;
+      lastTypeAt = Date.now();
       lastCh = actual;
       typedLog += actual;
       if (/[\s]/.test(expected)) wordsTyped++;
       return actual;
     };
     let lastHud = 0;
+    let lastTypeAt = 0;
     let lastGameCh = '', lastGameTypeAt = 0, retries = 0;
     const trace = [];   // what the page showed right after each of the first keys
     let greenSeen = false;
