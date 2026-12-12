@@ -1,4 +1,4 @@
-// ---- Settings you can tweak ----   
+// ---- Settings you can tweak ----    
 const WPM = 130;                // average speed (higher = faster; the page read caps what is achievable)
 const STABLE_MS = 60;           // pause before the double-check read (lower = faster, riskier)
 const JITTER = 0.25;            // 0 = robotic, 0.5 = +/-50% random delay per key
