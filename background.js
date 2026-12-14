@@ -1,4 +1,4 @@
-// ---- Settings you can tweak ----    
+// ---- Settings you can tweak ----     
 const WPM = 150;                // fallback pace, only used when the page shows no clear acknowledgement
 const ACK_MS = 450;             // how long to wait for the page to confirm a key landed
 const STABLE_MS = 40;           // pause before the double-check read (colour-sampled keys only)
