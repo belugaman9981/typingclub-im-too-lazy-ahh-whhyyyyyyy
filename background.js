@@ -1,7 +1,8 @@
 // ---- Settings you can tweak ----
-const WPM = 130;                // average speed (higher = faster; the page read caps what is achievable)
-const STABLE_MS = 60;           // pause before the double-check read (lower = faster, riskier)
-const JITTER = 0.25;            // 0 = robotic, 0.5 = +/-50% random delay per key
+const WPM = 150;                // fallback pace, only used when the page shows no clear acknowledgement
+const ACK_MS = 450;             // how long to wait for the page to confirm a key landed
+const STABLE_MS = 40;           // pause before the double-check read (colour-sampled keys only)
+const JITTER = 0.12;            // 0 = robotic, 0.5 = +/-50% random delay (fallback pace only)
 const MISTAKE_EVERY_WORDS = 0;  // 0 = never type a wrong key on purpose
 const MISTAKE_WORD_SPREAD = 5;  // randomize the interval by +/- this many words
 const START_DELAY_MS = 400;     // wait after clicking before typing starts
@@ -100,6 +101,52 @@ function readState() {
     };
     const area = (el) => { const r = el.getBoundingClientRect(); return r.width * r.height; };
 
+    // ---- EdClub "boxed" lessons: read the lesson text itself (spaces are blank boxes) ----
+    // Done first: it is a plain DOM read (exact, no colour guessing) and it lets us skip the
+    // expensive scan of every element on the page when the lesson exposes its text.
+    let bx = null, boxedLines = 0;
+    try {
+      const lines = [...document.querySelectorAll('.boxed-line')]
+        .filter((l) => parseFloat(getComputedStyle(l).opacity) > 0.5 && l.querySelector('.boxed-char'));
+      boxedLines = lines.length;
+      for (const line of lines) {
+        const boxes = [...line.querySelectorAll('.boxed-char')];
+        const chars = boxes.map((b) => { const t = (b.textContent || '').replace(/\u00a0/g, ' '); return t.trim() === '' ? ' ' : t.trim(); });
+        // typed boxes have a green (correct) or pink (wrong) background; untyped boxes are white.
+        // The cursor is only an underline, so the next character is the first box that is not typed.
+        const typedKind = (b) => {
+          const sp = b.parentElement;
+          return kind(getComputedStyle(sp || b).backgroundColor) || kind(getComputedStyle(b).backgroundColor);
+        };
+        let cur = -1, typed = 0, reds = 0;
+        for (let i = 0; i < boxes.length; i++) {
+          const k = typedKind(boxes[i]);
+          if (k === 'green' || k === 'red') { typed++; if (k === 'red') reds++; }
+          else if (cur < 0) cur = i;
+        }
+        if (cur < 0) continue;          // this line is finished: the next visible line is the active one
+        bx = {
+          ch: chars[cur], cur, total: boxes.length, typed, reds,
+          preview: chars.map((c, i) => (i === cur ? '[' + (c === ' ' ? '_' : c) + ']' : c === ' ' ? '_' : c)).join('').slice(0, 40),
+        };
+        break;
+      }
+    } catch (e) { stats.boxErr = String(e).slice(0, 80); }
+
+    if (bx) {
+      stats.singles = bx.total;      // keeps the per-frame cache in poll() working
+      stats.green = bx.typed;
+      stats.red = bx.reds;
+      stats.chars = bx.ch === ' ' ? '(space)' : bx.ch;
+      stats.box = bx.preview + ' untypedFrom=' + bx.cur + '/' + bx.total;
+      return { ch: bx.ch, strength: 100, certain: true, stats };
+    }
+    if (boxedLines) {
+      // every visible line is complete, so the lesson is over: do not fall back to colour guessing
+      stats.singles = 1;
+      return { ch: null, strength: 0, certain: false, stats };
+    }
+
     const leaves = [...document.querySelectorAll('*')].filter((el) => el.children.length === 0 && vis(el));
     const singles = leaves.filter((el) => text(el).length === 1);
     stats.singles = singles.length;
@@ -188,42 +235,8 @@ function readState() {
       stats.blanks = rowCards.filter((c) => (c.textContent || '').trim() === '').length;
     }
 
-    // ---- EdClub "boxed" lessons: read the lesson text itself (spaces are blank boxes) ----
-    // The next character is the first box that is not yet green/pink (see below).
-    let bx = null;
-    try {
-      const line = [...document.querySelectorAll('.boxed-line')].find((l) => parseFloat(getComputedStyle(l).opacity) > 0.5 && l.querySelector('.boxed-char'));
-      if (line) {
-        const boxes = [...line.querySelectorAll('.boxed-char')];
-        const sigOf = (b) => {
-          const sp = b.parentElement, cb = getComputedStyle(b), cp = sp ? getComputedStyle(sp) : cb;
-          return [b.className, sp ? sp.className : '', cp.backgroundColor, cb.color, cp.color, cb.textDecorationLine, cp.boxShadow].join('|');
-        };
-        const sigs = boxes.map(sigOf);
-        const chars = boxes.map((b) => { const t = (b.textContent || '').replace(/\u00a0/g, ' '); return t.trim() === '' ? ' ' : t.trim(); });
-        // typed boxes have a green (correct) or pink (wrong) background; untyped boxes are white.
-        // The cursor is only an underline, so the next character is the first box that is not typed.
-        const typedKind = (b) => {
-          const sp = b.parentElement;
-          return kind(getComputedStyle(sp || b).backgroundColor) || kind(getComputedStyle(b).backgroundColor);
-        };
-        const isTyped = (b) => { const k = typedKind(b); return k === 'green' || k === 'red'; };
-        let cur = boxes.findIndex((b) => !isTyped(b));
-        const st0 = cur < 0 ? boxes.length : cur;
-        bx = { ch: cur >= 0 ? chars[cur] : null };
-        const groups = {};
-        boxes.forEach((b, i) => { (groups[sigs[i]] = groups[sigs[i]] || []).push(i + ':' + (chars[i] === ' ' ? '_' : chars[i])); });
-        stats.boxDump = Object.keys(groups).map((k) => '{' + k + '} -> ' + groups[k].join(',')).join('\n      ');
-        stats.box = chars.map((c, i) => (i === cur ? '[' + (c === ' ' ? '_' : c) + ']' : c === ' ' ? '_' : c)).join('').slice(0, 40) + ' untypedFrom=' + st0 + '/' + chars.length;
-      }
-    } catch (e) { stats.boxErr = String(e).slice(0, 80); }
-
-    let ch = null;
-    if (bx) {
-      ch = bx.ch;
-      stats.strength = 100;
-      stats.chars = ch === ' ' ? '(space)' : ch;
-    } else if (cards.length >= 3) {
+    let ch = null, certain = false;
+    if (cards.length >= 3) {
       const list = rowCards || cards;
       const next = list.find((el) => !kindsFor(el).has('green'));
       if (next && !kindsFor(next).has('red')) {      // a red card = a mistake is pending: don't type blindly
@@ -237,6 +250,7 @@ function readState() {
           const tx = getComputedStyle(next).textTransform;
           if (tx === 'uppercase') c = c.toUpperCase(); else if (tx === 'lowercase') c = c.toLowerCase();
           ch = c;
+          certain = true;                // read straight from the lesson's own DOM
           stats.strength = 100;
           stats.chars = c === ' ' ? '(space)' : c;
         }
@@ -258,20 +272,21 @@ function readState() {
         if (usable.length === 1) {            // anything ambiguous -> type nothing, look again
           ch = usable[0];
           if (shift && /[a-z]/.test(ch)) ch = ch.toUpperCase();
+          certain = maxS >= 90;               // a strong, single lit key is a reliable read
         }
       }
       // a special key (space/enter/tab) must be clearly the lit one to beat a letter;
       // a near-tie means "not sure", so type nothing and look again
-      if (specS >= 60 && (maxS < 60 || specS > maxS * 1.6)) { ch = specCh; stats.strength = Math.round(specS); }
+      if (specS >= 60 && (maxS < 60 || specS > maxS * 1.6)) { ch = specCh; certain = specS >= 90; stats.strength = Math.round(specS); }
       else if (specS >= 60 && specS >= maxS * 0.85) ch = null;
     } else if (wantSpace && (spec.space || 0) >= 60) ch = ' ';
     else if (wantEnter) ch = '\n';
     else if (wantTab) ch = '\t';
 
-    return { ch, strength: stats.strength || 0, stats };
+    return { ch, strength: stats.strength || 0, certain, stats };
   } catch (e) {
     stats.error = String(e);
-    return { ch: null, stats };
+    return { ch: null, strength: 0, certain: false, stats };
   }
 }
 
@@ -625,21 +640,25 @@ async function poll(tabId) {
       : (await injectEach(tabId, readState)).filter((r) => r.result);
   } catch (e) {
     lessonFrames.delete(tabId);
-    return { ch: null, strength: 0, stats: [{ error: String(e) }] };
+    return { ch: null, strength: 0, certain: false, stats: [{ error: String(e) }] };
   }
   pollMs += Date.now() - t; pollN++;
   const stats = res.map((r) => r.result && r.result.stats).filter(Boolean);
+  // a frame holds the lesson if it has plenty of single characters, or if it exposes the
+  // lesson text directly (a short boxed line can have only a handful of characters)
+  const isLesson = (r) => !!(r && r.result && r.result.stats && (r.result.stats.singles > 20 || r.result.stats.box));
   if (cached === undefined) {
     const best = res
-      .filter((r) => r.result && r.result.stats.singles > 20)
+      .filter(isLesson)
       .sort((x, y) => y.result.stats.singles - x.result.stats.singles)[0];
     if (best) lessonFrames.set(tabId, best.frameId);
-  } else if (!res[0] || !res[0].result || res[0].result.stats.singles <= 20) {
+  } else if (!isLesson(res[0])) {
     lessonFrames.delete(tabId);      // lesson frame changed: search all frames next time
   }
   const hit = res.find((r) => r.result && r.result.ch);
   return {
-    ch: hit ? hit.result.ch : null, strength: hit ? hit.result.strength : 0, stats,
+    ch: hit ? hit.result.ch : null, strength: hit ? hit.strength : 0,
+    certain: hit ? hit.result.certain === true : false, stats,
     green: Math.max(0, ...stats.map((x) => (x && x.green) || 0)),
     cards: Math.max(0, ...stats.map((x) => (x && x.cards) || 0)),
   };
@@ -651,6 +670,10 @@ chrome.action.onClicked.addListener(async (tab) => {
   const target = { tabId: tab.id };
   if (running.has(tab.id)) { running.delete(tab.id); return; } // second click = stop
   running.add(tab.id);
+  try {
+    chrome.action.setBadgeBackgroundColor({ tabId: tab.id, color: '#1b8a3a' });
+    chrome.action.setBadgeText({ tabId: tab.id, text: 'ON' });
+  } catch (_) {}
 
   let sent = 0, lastCh = '', reason = '', lastStats = [], typedLog = '';
   try {
@@ -683,12 +706,6 @@ chrome.action.onClicked.addListener(async (tab) => {
     let nextMistakeWord = nextMistakeWordTarget(0);
     const mistakes = [];
     const typeExpectedChar = async (expected) => {
-      // After a space is typed the lit spacebar often stays lit for a moment while the page
-      // re-renders. Re-reading during that window used to fire the spacebar a second time,
-      // which is where most of the space-key errors came from. Skip that duplicate.
-      if ((expected === ' ' || expected === '\t') && expected === lastCh && Date.now() - lastTypeAt < 260) {
-        return expected;
-      }
       let actual = expected;
       if (MISTAKE_EVERY_WORDS > 0 && wordsTyped >= nextMistakeWord && /[a-z]/i.test(expected)) {
         actual = makeSubtleMistake(expected);
@@ -708,6 +725,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     };
     let lastHud = 0;
     let lastTypeAt = 0;
+    let lastAck = true;   // did the page visibly confirm the last keypress?
     let lastGameCh = '', lastGameTypeAt = 0, retries = 0;
     const trace = [];   // what the page showed right after each of the first keys
     let greenSeen = false;
@@ -755,7 +773,7 @@ chrome.action.onClicked.addListener(async (tab) => {
       const t0 = Date.now();
       if (AUTO_CONTINUE && Date.now() - typingStart > MAX_RUN_MINUTES * 60000) { reason = 'time limit (' + MAX_RUN_MINUTES + ' min)'; break; }
 
-      if (Date.now() - lastHud > 2000) { lastHud = Date.now(); await hud(tab.id, typedLog, sent); }
+      if (Date.now() - lastHud > 5000) { lastHud = Date.now(); await hud(tab.id, typedLog, sent); }
 
       // Games: type each letter the game draws (read via the canvas-text hook)
       const gameLetters = await pollGame(tab.id);
@@ -801,47 +819,61 @@ chrome.action.onClicked.addListener(async (tab) => {
         if (idleFor > 1500 && !lessonUnfinished(st.stats) && await tryEnter(ALLOW_BLIND_ENTER && ((st.cards || 0) >= 3 || idleFor > 4000))) continue;
         const idleLimit = AUTO_CONTINUE ? IDLE_STOP_MS : GIVE_UP_AFTER_MS;
         if (Date.now() - lastFound > idleLimit) { reason = 'nothing to type for ' + idleLimit / 1000 + 's (and no Continue/Next button found)'; break; }
-        await sleep(250);
+        // something is lit but not decidable yet (mid-fade): look again quickly instead of idling
+        const busy = st.stats.some((s) => s && (s.highlighted || 0) > 0);
+        await sleep(busy ? 40 : 250);
         continue;
       }
       lastFound = Date.now();
-      await sleep(STABLE_MS);                   // re-read: only type if the highlight is stable
-      const st2 = await poll(tab.id);
-      // skip if the key changed or its brightness is still changing (mid-fade)
-      if (st2.ch !== st.ch || Math.abs(st2.strength - st.strength) > 0.04 * Math.max(st.strength, 1)) continue;
-      await typeExpectedChar(st.ch);
-      blindEnters = 0;
-      // wait until the page shows the key was accepted (a card turns green) or an error appears
-      if (st2.green > 0) greenSeen = true;
-      if ((st.ch === ' ' || st.ch === '\n' || st.ch === '\t') && (st2.cards || 0) < 3) {
-        // a space never turns anything green: just wait for the lit key to move off it
-        const ws = Date.now();
-        let lastPs = null;
-        while (running.has(tab.id) && Date.now() - ws < 400) {
-          await sleep(25);
-          const ps = await poll(tab.id);
-          lastPs = ps;
-          if (ps.ch !== st.ch) break;
-        }
-        trace.push(JSON.stringify(st.ch) + ' -> next lit ' + JSON.stringify(lastPs ? lastPs.ch : '?') +
-          ', red ' + (lastPs ? Math.max(0, ...lastPs.stats.map((x) => (x && x.red) || 0)) : '?'));
-        if (trace.length > 14) trace.shift();
-      } else if ((st2.cards || 0) >= 3 || greenSeen) {
-        const waitStart = Date.now();
-        const g0 = st2.green || 0;
-        let p = null, redP = 0;
-        while (running.has(tab.id) && Date.now() - waitStart < 700) {
-          await sleep(25);
-          p = await poll(tab.id);
-          redP = Math.max(0, ...p.stats.map((x) => (x && x.red) || 0));
-          if ((p.green || 0) > g0 || redP > redBase) break;
-        }
-        if (p && p.green > 0) greenSeen = true;
-        trace.push(JSON.stringify(st.ch) + ' -> green ' + g0 + '>' + (p ? p.green : '?') + ', red ' + redP);
-        if (trace.length > 14) trace.shift();
+      // Only the colour-sampled keyboard needs a stability re-read: reads that come from the
+      // lesson's own DOM (text boxes, card rows) are already unambiguous.
+      let ch = st.ch;
+      if (!st.certain) {
+        await sleep(STABLE_MS);
+        const st2 = await poll(tab.id);
+        // skip if the key changed or its brightness is still changing (mid-fade)
+        if (st2.ch !== st.ch || Math.abs(st2.strength - st.strength) > 0.04 * Math.max(st.strength, 1)) continue;
+        ch = st2.ch;
       }
-      // only wait for what's left of this key's time slot (reading the page already used some)
-      await sleep(Math.max(0, baseDelay * (1 + (Math.random() * 2 - 1) * JITTER) - (Date.now() - t0)));
+      const g0 = st.green || 0;
+      const rd0 = Math.max(0, ...st.stats.map((x) => (x && x.red) || 0));
+      const isSpace = ch === ' ' || ch === '\n' || ch === '\t';
+      // A space (and most games) never turn anything green, so only the lit key moving away can
+      // confirm those; a lesson with a card row confirms every character by colour.
+      const ackCap = isSpace ? 200 : (st.cards >= 3 || st.certain ? ACK_MS : 150);
+
+      // Reading the same character again while the page never confirmed the previous one is
+      // almost always the same highlight still lit (the spacebar is the worst offender). Wait
+      // instead of sending it twice; a real repeat is still typed once the window expires.
+      if (ch === lastCh && !lastAck && Date.now() - lastTypeAt < Math.max(400, ackCap + 120)) {
+        await sleep(60);
+        continue;
+      }
+
+      await typeExpectedChar(ch);
+      blindEnters = 0;
+
+      // Wait for the page to acknowledge the key before reading again: this is what keeps it
+      // from racing ahead and typing the next character against the wrong position.
+      const tAck = Date.now();
+      let acked = false, p = null, redP = rd0;
+      while (running.has(tab.id) && Date.now() - tAck < ackCap) {
+        await sleep(16);
+        p = await poll(tab.id);
+        redP = Math.max(0, ...p.stats.map((x) => (x && x.red) || 0));
+        if (redP > redBase) break;                       // wrong key: the guard above deals with it
+        if ((p.green || 0) > g0) { greenSeen = true; acked = true; break; }
+        if (p.ch && p.ch !== ch) { acked = true; break; }
+      }
+      if (p && p.green > 0) greenSeen = true;
+      lastAck = acked;
+      trace.push(JSON.stringify(ch) + ' -> ack ' + (acked ? (Date.now() - tAck) + 'ms' : 'timeout') +
+        ', green ' + g0 + '>' + (p ? p.green : '?') + ', red ' + redP);
+      if (trace.length > 14) trace.shift();
+
+      // Nothing to confirm (the same character twice in a row, or a slow frame): fall back to
+      // time-based pacing instead of running ahead of the page.
+      if (!acked) await sleep(Math.max(0, baseDelay * (1 + (Math.random() * 2 - 1) * JITTER) - (Date.now() - t0)));
     }
     } catch (e) {
       // clicking Cancel / X on the yellow banner is a normal way to stop: still show the report
@@ -903,6 +935,7 @@ chrome.action.onClicked.addListener(async (tab) => {
     } catch (_) {}
   } finally {
     running.delete(tab.id);
+    try { chrome.action.setBadgeText({ tabId: tab.id, text: '' }); } catch (_) {}
     try { await send(target, 'Emulation.setFocusEmulationEnabled', { enabled: false }); } catch (_) {}
     try { await chrome.debugger.detach(target); } catch (_) {}
   }
